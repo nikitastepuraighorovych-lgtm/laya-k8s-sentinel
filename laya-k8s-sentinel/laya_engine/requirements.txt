@@ -1,8 +1,0 @@
-# Core runtime for INT8 ONNX CPU serving (no PyTorch/CUDA required at runtime)
-onnxruntime>=1.19.0
-numpy>=1.26.0
-transformers>=4.48.0
-tokenizers>=0.20.0
-
-# Optional: uncomment to run the official PyTorch LAYA backend directly
-# laya>=0.1.0

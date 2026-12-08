@@ -1,4 +1,9 @@
 {{- if and .Values.sentinel.enabled .Values.sentinel.networkPolicy.enabled }}
+{{/*
+Self-protection NetworkPolicy for the sentinel Pod:
+only port 8080 (Falco/Alertmanager webhooks + /metrics + probes) is reachable
+from inside the cluster; laya-engine on 8090 stays loopback-only inside the Pod.
+*/}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

@@ -1,4 +1,10 @@
-"""Localhost HTTP inference sidecar for LAYA Ops and Security decision schemas."""
+"""Localhost HTTP inference sidecar for LAYA Ops and Security decision schemas.
+
+Design note:
+    This server binds to 127.0.0.1:8090 inside the sentinel Pod so only the
+    co-located controller container can query it—no cluster Service or Ingress
+    exposes the model endpoint externally.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +17,7 @@ from typing import Any, Dict, Optional, Tuple
 from laya_engine.backends import DecisionBackend, create_backend
 from laya_engine.schemas import OPS_QUESTIONS, SECURITY_QUESTIONS, sanitize_digest
 
+# Cap incoming HTTP payloads at 32 KiB; digests are <=1200 chars so anything larger is invalid.
 MAX_BODY_BYTES = 32 * 1024
 
 
@@ -81,6 +88,7 @@ class LayaRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing non-empty 'digest' string"})
             return
 
+        # Sanitize before inference so oversized or control-char inputs cannot overflow context.
         digest = sanitize_digest(data["digest"])
         questions = OPS_QUESTIONS if self.path == "/v1/decide/ops" else SECURITY_QUESTIONS
         try:

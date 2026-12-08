@@ -1,4 +1,10 @@
-"""Configuration loader for laya-k8s-sentinel (policy.json + environment overrides)."""
+"""Configuration loader for laya-k8s-sentinel (policy.json + environment overrides).
+
+Config layering:
+    1. Built-in safe defaults in `SentinelConfig`.
+    2. Helm-mounted ConfigMap JSON at `/etc/sentinel/policy.json` (rendered from `values.yaml`).
+    3. Environment variables (`SENTINEL_*`), which override the ConfigMap for quick testing.
+"""
 
 from __future__ import annotations
 
@@ -21,31 +27,31 @@ DEFAULT_PROTECTED_NAMESPACES = [
 class SentinelConfig:
     """Runtime policy and operational thresholds for the sentinel controller."""
 
-    mode: str = "autonomous"
+    mode: str = "autonomous"                      # autonomous | guarded | alert-only
     listen_host: str = "0.0.0.0"
     listen_port: int = 8080
-    laya_mode: str = "http"  # "http" | "inprocess"
+    laya_mode: str = "http"                       # "http" (sidecar) | "inprocess" (single process)
     laya_url: str = "http://127.0.0.1:8090"
     laya_timeout_sec: float = 5.0
-    defense_enabled: bool = True
-    operations_enabled: bool = True
-    network_policy_cni: bool = True
+    defense_enabled: bool = True                  # Security track (Falco + privileged pods)
+    operations_enabled: bool = True               # Ops track (CrashLoop / OOM / node health)
+    network_policy_cni: bool = True               # False -> Sec-1 falls back to snapshot_and_kill
     protected_namespaces: List[str] = field(default_factory=lambda: list(DEFAULT_PROTECTED_NAMESPACES))
     protected_workload_labels: Dict[str, str] = field(
         default_factory=lambda: {"sentinel.laya.io/critical": "true"}
     )
-    min_ops_confidence: float = 0.85
-    min_security_confidence: float = 0.88
-    min_high_blast_confidence: float = 0.93
-    cooldown_seconds: int = 300
-    reexploit_threshold: int = 3
-    global_circuit_breaker_ratio: float = 0.15
+    min_ops_confidence: float = 0.85              # Minimum LAYA probability for Tier 0-1 ops actions
+    min_security_confidence: float = 0.88         # Minimum LAYA true-positive & action probability
+    min_high_blast_confidence: float = 0.93       # Stricter bar for rollback, cordon, scale-to-0
+    cooldown_seconds: int = 300                   # Wait window before acting on same workload again
+    reexploit_threshold: int = 3                  # Security hits in window before scaling Deployment to 0
+    global_circuit_breaker_ratio: float = 0.15    # Freeze all mutations if >15% of workloads fail at once
     verify_delay_seconds: int = 60
     watch_interval_seconds: int = 15
     webhook_url: str = ""
     namespace: str = "autopilot-system"
     in_cluster: bool = True
-    max_replicas_cap: int = 20
+    max_replicas_cap: int = 20                    # Hard ceiling for autonomous scale_replicas
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:

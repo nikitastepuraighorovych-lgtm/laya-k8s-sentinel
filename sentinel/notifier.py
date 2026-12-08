@@ -1,4 +1,9 @@
-"""Notification webhook client and Prometheus text-format metrics registry."""
+"""Notification webhook client and Prometheus text-format metrics registry.
+
+Metrics are rendered directly in Prometheus exposition format (0.0.4) at `/metrics`
+without requiring `prometheus_client`, and webhook delivery fails soft so an
+unreachable Slack/Discord endpoint never blocks autonomous containment.
+"""
 
 from __future__ import annotations
 

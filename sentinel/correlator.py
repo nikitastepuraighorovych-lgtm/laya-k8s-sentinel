@@ -1,4 +1,12 @@
-"""Event correlation, debouncing, re-exploitation tracking, and sanitized LAYA digest builder."""
+"""Event correlation, debouncing, re-exploitation tracking, and sanitized LAYA digest builder.
+
+Why this layer sits before LAYA:
+    1. Medium clusters produce alert storms when a rollout or node breaks; debouncing
+       collapses bursts into one classification per workload.
+    2. LAYA's context window is ~512 tokens (~320 tokens for state), so raw logs or
+       attacker-controlled `proc.cmdline` cannot be passed verbatim—each field is
+       capped independently so long argv strings cannot push the Falco rule out.
+"""
 
 from __future__ import annotations
 
@@ -61,7 +69,12 @@ class Correlator:
     def record_security_hit(
         self, namespace: str, workload: str, image_digest: str = "", now: Optional[float] = None
     ) -> int:
-        """Track repeated security compromises against the same workload/image."""
+        """Track repeated security compromises against the same workload/image.
+
+        Used by SecurityExecutor to detect re-exploitation loops: if an attacker
+        keeps popping newly spawned pods of the same compromised image, we escalate
+        from per-pod quarantine (Sec-1/Sec-2) to workload-level containment (Sec-3).
+        """
         ts = now if now is not None else time.time()
         key = (namespace, workload, image_digest or "default")
         with self._lock:
@@ -73,6 +86,8 @@ class Correlator:
     @staticmethod
     def build_sanitized_digest(signal: Signal) -> str:
         """Build a compact <=1000-char digest resistant to untrusted argv/log context stuffing."""
+        # Trusted metadata goes first (namespace, workload, Falco rule, exit signals)
+        # so it is always preserved near the front of LAYA's context window.
         parts: List[str] = [
             f"track={_clean_field(signal.track, 16)}",
             f"ns={_clean_field(signal.namespace, 63)}",

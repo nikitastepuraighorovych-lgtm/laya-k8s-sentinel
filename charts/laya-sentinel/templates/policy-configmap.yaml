@@ -1,4 +1,8 @@
 {{- if .Values.sentinel.enabled }}
+{{/*
+Renders Helm .Values.sentinel into JSON at /etc/sentinel/policy.json, which is
+mounted read-only into the controller container and read by sentinel/config.py.
+*/}}
 apiVersion: v1
 kind: ConfigMap
 metadata:

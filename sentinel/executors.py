@@ -1,4 +1,14 @@
-"""Dual closed-loop executors for Operations self-healing and Security containment."""
+"""Dual closed-loop executors for Operations self-healing and Security containment.
+
+Pipeline for every incident:
+    Signal -> Correlator digest -> LAYA decision -> PolicyGate -> Execute -> Audit (IncidentRecord + Event + Metrics)
+
+OpsExecutor follows a reversible remediation ladder (Tier 0 wait/restart -> Tier 1
+rollback/scale -> Tier 2 cordon -> Tier 3 alert) and supports rollback snapshots.
+SecurityExecutor follows a forensic-first containment ladder (Sec-0 suppress ->
+Sec-1 NetworkPolicy quarantine -> Sec-2 snapshot_and_kill -> Sec-3 workload
+containment -> Sec-4 node cordon).
+"""
 
 from __future__ import annotations
 
@@ -59,13 +69,16 @@ class OpsExecutor:
         self.notifier = notifier
 
     def handle(self, signal: Signal, now: Optional[float] = None) -> ExecutionResult:
+        # Step 1: Register failure so the global circuit breaker sees cluster-wide spikes immediately.
         self.gate.record_failure(signal.namespace, signal.workload or signal.pod, now=now)
         self.notifier.metrics.set_circuit_breaker(self.gate.is_circuit_open(now=now))
 
+        # Step 2: Build <=1000-char digest and ask LAYA for root cause, action, and auto_safe.
         digest = self.correlator.build_sanitized_digest(signal)
         decision: OpsDecision = self.laya.decide_ops(digest)
         self.notifier.metrics.inc_incident("ops", decision.root_cause)
 
+        # Step 3: Validate the proposed mutation against all deterministic PolicyGate rules.
         gate_res: GateDecision = self.gate.evaluate_ops(
             signal=signal,
             recommended_action=decision.recommended_action,
@@ -74,6 +87,7 @@ class OpsExecutor:
             now=now,
         )
 
+        # Step 4: Snapshot pre-action state (e.g., replica count) before mutating anything.
         snapshot = self._take_snapshot(signal)
         executed = gate_res.effective_action
         blocked_reason = "" if gate_res.allowed else gate_res.reason
@@ -86,6 +100,7 @@ class OpsExecutor:
             if executed not in ("wait", "alert_only"):
                 self.gate.record_action("ops", signal.namespace, signal.workload or signal.pod, now=now)
 
+        # Step 5: Record Prometheus metrics and persist an IncidentRecord CRD for auditability.
         self.notifier.metrics.inc_action("ops", executed)
         incident_name = self._write_incident_record(signal, decision, executed, blocked_reason, digest)
         return ExecutionResult(
@@ -270,7 +285,8 @@ class SecurityExecutor:
                 proposed = "quarantine_workload"
                 action_prob = max(action_prob, self.config.min_high_blast_confidence)
 
-        # If NetworkPolicy CNI is unavailable, downgrade Sec-1 network_quarantine -> Sec-2 snapshot_and_kill
+        # Sec-1 prefers NetworkPolicy quarantine because it preserves the live pod for
+        # forensics; if the cluster CNI lacks NetworkPolicy enforcement, fall back to Sec-2.
         if proposed == "network_quarantine" and not self.config.network_policy_cni:
             proposed = "snapshot_and_kill"
 
@@ -321,6 +337,7 @@ class SecurityExecutor:
             return forensic_logs
 
         if action == "network_quarantine" and signal.pod:
+            # Label the compromised pod first, then bind a deny-all NetworkPolicy to that label.
             self.kube.label_pod(signal.namespace, signal.pod, {"sentinel.laya.io/quarantined": "true"})
             policy_name = f"sentinel-quarantine-{signal.pod}"[:63]
             self.kube.apply_quarantine_network_policy(
@@ -328,6 +345,7 @@ class SecurityExecutor:
             )
             self._emit_security_alert(signal, decision, action, "pod isolated via deny-all NetworkPolicy")
         elif action == "snapshot_and_kill" and signal.pod:
+            # Capture tail logs BEFORE deleting the pod so evidence survives termination.
             forensic_logs = self.kube.get_pod_logs(signal.namespace, signal.pod, tail_lines=30)
             self.kube.delete_pod(signal.namespace, signal.pod)
             self._emit_security_alert(signal, decision, action, "forensic logs captured and pod terminated")

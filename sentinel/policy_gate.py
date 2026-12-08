@@ -1,4 +1,10 @@
-"""Safety & policy gate enforcing mode, Tier-0 asset shield, GitOps rules, circuit breaker, cooldowns, and confidence bars."""
+"""Safety & policy gate enforcing mode, Tier-0 asset shield, GitOps rules, circuit breaker, cooldowns, and confidence bars.
+
+Core principle:
+    LAYA proposes an action with calibrated probabilities, but deterministic code
+    decides whether that mutation is safe to run right now. Whenever any guardrail
+    rejects a mutation, `PolicyGate` downgrades it to `alert_only` instead of acting.
+"""
 
 from __future__ import annotations
 
@@ -59,10 +65,12 @@ class PolicyGate:
             self._failures.pop(k, None)
 
     def is_circuit_open(self, now: Optional[float] = None) -> bool:
+        """Trip if too many distinct workloads fail at once (indicates cluster-wide outage)."""
         ts = now if now is not None else time.time()
         with self._lock:
             self._prune_failures(ts)
             failing = len(self._failures)
+            # Require at least 3 distinct failing workloads so small dev namespaces don't trip it.
             if failing < 3:
                 return False
             ratio = failing / max(1, self._total_workloads)
@@ -82,12 +90,14 @@ class PolicyGate:
             self._cooldowns[(track, namespace, workload)] = ts
 
     def effective_mode(self, signal: Signal) -> str:
+        """Allow per-workload overrides via `sentinel.laya.io/mode` annotation."""
         override = signal.annotations.get("sentinel.laya.io/mode", "").strip().lower()
         if override in VALID_MODES:
             return override
         return self.config.mode
 
     def is_protected_asset(self, signal: Signal) -> bool:
+        """Prevent attackers from triggering Self-DoS against core cluster infrastructure."""
         if signal.namespace in self.config.protected_namespaces:
             return True
         for k, v in self.config.protected_workload_labels.items():
@@ -97,6 +107,7 @@ class PolicyGate:
 
     @staticmethod
     def is_gitops_managed(signal: Signal) -> bool:
+        """Detect ArgoCD/Flux ownership so we don't fight GitOps controllers over Deployment specs."""
         for key in GITOPS_KEYS:
             if key in signal.annotations or key in signal.labels:
                 return True
@@ -203,7 +214,8 @@ class PolicyGate:
                 f"per-workload cooldown active for {signal.namespace}/{workload_key}",
             )
 
-        # 6. Calibrated LAYA confidence bars
+        # 6. Calibrated LAYA confidence bars (requires BOTH action confidence and
+        # safety/true-positive probability to clear the tier threshold).
         required_conf = (
             max(base_threshold, self.config.min_high_blast_confidence)
             if action in high_blast_set

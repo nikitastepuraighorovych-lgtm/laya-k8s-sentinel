@@ -1,4 +1,9 @@
-"""Entrypoint for the autonomous laya-k8s-sentinel controller."""
+"""Entrypoint for the autonomous laya-k8s-sentinel controller.
+
+Wires configuration, Kubernetes client (in-cluster or local FakeKubeClient),
+LAYA client (sidecar HTTP or in-process), correlator, policy gate, dual executors,
+background ClusterWatcher, and the HTTP webhook server with clean shutdown.
+"""
 
 from __future__ import annotations
 
@@ -54,6 +59,7 @@ def main() -> None:
     host, port = server.server_address
 
     def _shutdown(_signum: int, _frame: object) -> None:
+        # Stop the background watcher first, then exit serve_forever() on SIGINT/SIGTERM.
         watcher.stop()
         server.shutdown()
 

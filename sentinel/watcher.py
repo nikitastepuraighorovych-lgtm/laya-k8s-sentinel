@@ -1,4 +1,10 @@
-"""Background Kubernetes pod/metrics watcher feeding Ops & API-security signals."""
+"""Background Kubernetes pod/metrics watcher feeding Ops & API-security signals.
+
+Runs on a daemon thread alongside the HTTP webhook server so the sentinel detects:
+    - Pod crash loops, OOMKills, and image/config errors without needing Prometheus.
+    - Pre-OOM memory saturation (>=92% of limit) via `metrics.k8s.io`.
+    - Control-plane security anomalies such as `privileged: true` pods outside system namespaces.
+"""
 
 from __future__ import annotations
 
@@ -61,12 +67,15 @@ class ClusterWatcher:
 
     def reconcile_once(self) -> None:
         pods = self.kube.list_pods()
+        # Feed total unique workload count into PolicyGate so the global circuit
+        # breaker computes an accurate cluster-wide failure ratio.
         workloads = {(p.namespace, p.owner_name or p.name) for p in pods}
         self.policy_gate.update_total_workloads(len(workloads))
 
         for pod in pods:
             self._inspect_pod(pod)
 
+        # Optional pre-failure check: requires metrics-server (`metrics.k8s.io`).
         for metric in self.kube.list_pod_metrics():
             if metric.memory_pct >= 92.0:
                 sig = Signal(

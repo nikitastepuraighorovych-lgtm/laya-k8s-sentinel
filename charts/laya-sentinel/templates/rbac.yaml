@@ -1,4 +1,10 @@
 {{- if .Values.sentinel.enabled }}
+{{/*
+Dynamic least-privilege RBAC driven by sentinel.mode and enabled tracks:
+  - alert-only: strictly read-only on pods/deployments/nodes/networkpolicies (zero mutations).
+  - guarded:    adds pod/deployment/networkpolicy mutations; omits node cordon & scale-to-0.
+  - autonomous: grants full Tier 0-4 / Sec 0-4 verbs only for tracks that are enabled.
+*/}}
 {{- $isAlertOnly := eq .Values.sentinel.mode "alert-only" -}}
 {{- $isAutonomous := eq .Values.sentinel.mode "autonomous" -}}
 apiVersion: rbac.authorization.k8s.io/v1

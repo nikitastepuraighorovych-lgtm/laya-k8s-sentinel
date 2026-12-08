@@ -1,4 +1,10 @@
-"""Client wrapper for LAYA decision engine (localhost HTTP sidecar or in-process backend)."""
+"""Client wrapper for LAYA decision engine (localhost HTTP sidecar or in-process backend).
+
+Supports two deployment topologies:
+    - `mode="http"`: standard Kubernetes Pod with controller + `laya-engine` sidecar
+      communicating over `127.0.0.1:8090` (isolates ML memory & deps from controller).
+    - `mode="inprocess"`: single-process mode for local dev, unit tests, and evals.
+"""
 
 from __future__ import annotations
 

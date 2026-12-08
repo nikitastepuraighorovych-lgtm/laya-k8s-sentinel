@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Export convaiinnovations/laya to INT8 ONNX for low-footprint CPU serving in Kubernetes."""
+"""Export convaiinnovations/laya to INT8 ONNX for low-footprint CPU serving in Kubernetes.
+
+Why ONNX + INT8:
+    Raw FP32 ModernBERT-large (~421M params) + PyTorch needs ~1.7 GB weights and ~3 GB RAM.
+    Dynamic INT8 quantization shrinks the graph to ~520 MB and removes PyTorch/CUDA from
+    the runtime container image while preserving decision accuracy on CPU.
+"""
 
 from __future__ import annotations
 
@@ -61,6 +67,7 @@ def export_laya_to_onnx(model_id: str, output_dir: Path, quantize_int8: bool = T
             weight_type=QuantType.QInt8,
         )
 
+        # Verify quantized graph outputs stay close to FP32 before shipping the model.
         fp32_sess = ort.InferenceSession(str(fp32_path), providers=["CPUExecutionProvider"])
         int8_sess = ort.InferenceSession(str(int8_path), providers=["CPUExecutionProvider"])
         ort_in = {

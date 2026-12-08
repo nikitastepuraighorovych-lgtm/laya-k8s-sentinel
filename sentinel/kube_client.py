@@ -1,4 +1,10 @@
-"""Kubernetes API client abstraction with stdlib InClusterClient and FakeKubeClient."""
+"""Kubernetes API client abstraction with stdlib InClusterClient and FakeKubeClient.
+
+Design choice:
+    Using Python's built-in `urllib.request` + `ssl` against the Pod's mounted
+    ServiceAccount token avoids heavy third-party client dependencies, keeps the
+    controller image tiny, and makes local testing with `FakeKubeClient` instant.
+"""
 
 from __future__ import annotations
 
@@ -233,7 +239,9 @@ class InClusterKubeClient(KubeClient):
         )
 
     def rollback_deployment(self, namespace: str, name: str) -> int:
-        # Locate previous ReplicaSet owned by this Deployment and apply its pod template
+        # Kubernetes Deployments store revision history on child ReplicaSets.
+        # Sort owned ReplicaSets by revision descending and patch the Deployment's
+        # pod template back to the second-newest ReplicaSet (the prior revision).
         rs_list = self._request("GET", f"/apis/apps/v1/namespaces/{namespace}/replicasets") or {}
         candidates = []
         for rs in rs_list.get("items", []):
@@ -273,6 +281,9 @@ class InClusterKubeClient(KubeClient):
     def apply_quarantine_network_policy(
         self, namespace: str, policy_name: str, pod_selector: Dict[str, str]
     ) -> None:
+        # Empty `ingress: []` and `egress: []` with both policyTypes creates a
+        # strict deny-all network quarantine around matching pods while keeping
+        # the container filesystem/process state alive for forensic inspection.
         manifest = {
             "apiVersion": "networking.k8s.io/v1",
             "kind": "NetworkPolicy",
@@ -520,7 +531,8 @@ def _pod_from_k8s(obj: Dict[str, Any]) -> PodInfo:
     owners = meta.get("ownerReferences") or []
     owner_kind = owners[0].get("kind", "Pod") if owners else "Pod"
     owner_name = owners[0].get("name", meta.get("name", "")) if owners else meta.get("name", "")
-    # Normalize ReplicaSet -> Deployment name (strip pod-template-hash suffix)
+    # Pods owned by a Deployment actually carry an ownerReference to a ReplicaSet
+    # named `<deployment>-<pod-template-hash>`; strip the hash to group by Deployment.
     if owner_kind == "ReplicaSet" and "-" in owner_name:
         owner_kind = "Deployment"
         owner_name = owner_name.rsplit("-", 1)[0]

@@ -1,2 +1,0 @@
-# Pure Python stdlib controller — zero external runtime packages required.
-# Optional: install laya_engine/requirements.txt only when running SENTINEL_LAYA_MODE=inprocess.

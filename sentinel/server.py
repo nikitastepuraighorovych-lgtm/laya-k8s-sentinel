@@ -1,4 +1,11 @@
-"""HTTP webhook & observability server for Falco, Alertmanager, health probes, and Prometheus metrics."""
+"""HTTP webhook & observability server for Falco, Alertmanager, health probes, and Prometheus metrics.
+
+Endpoints:
+    POST /webhook/falco         -> runtime security alerts from the Falco DaemonSet
+    POST /webhook/alertmanager  -> optional Prometheus Alertmanager v4 alerts[]
+    GET  /healthz, /readyz      -> Kubernetes liveness and readiness probes
+    GET  /metrics               -> Prometheus text metrics
+"""
 
 from __future__ import annotations
 
@@ -115,6 +122,8 @@ class SentinelRequestHandler(BaseHTTPRequestHandler):
         image = str(fields.get("container.image.repository") or "")
         cmdline = str(fields.get("proc.cmdline") or "")
 
+        # Enrich the Falco alert with K8s owner/labels/annotations so PolicyGate can
+        # evaluate Tier-0 shields, GitOps annotations, and per-workload mode overrides.
         pod_obj = self.server.kube.get_pod(ns, pod_name) if pod_name != "unknown-pod" else None
         workload = pod_obj.owner_name if pod_obj and pod_obj.owner_name else pod_name
         workload_kind = pod_obj.owner_kind if pod_obj else "Deployment"

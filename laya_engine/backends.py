@@ -1,4 +1,11 @@
-"""Pluggable decision backends for LAYA: official laya, INT8 ONNX Runtime, and dev heuristic."""
+"""Pluggable decision backends for LAYA: official laya, INT8 ONNX Runtime, and dev heuristic.
+
+Three backends implement the exact same `DecisionBackend.predict()` contract so the
+rest of the system (`laya_engine.server` and `sentinel`) behaves identically in:
+    - Production CPU clusters (`OnnxBackend` -> ~520 MB INT8 weights, no PyTorch/GPU)
+    - Full PyTorch / fine-tuned setups (`LayaBackend` -> `convaiinnovations/laya`)
+    - Local dev, unit tests, and CI (`HeuristicBackend` -> zero weight downloads)
+"""
 
 from __future__ import annotations
 
@@ -33,12 +40,14 @@ class LayaBackend(DecisionBackend):
                 "with laya enabled, or set LAYA_BACKEND=onnx|heuristic."
             ) from exc
         self.model_id = model_id
+        # Loads the ModernBERT-large encoder + RLCD-calibrated decision head.
         self._agent = laya.Agent(model_id)
 
     def predict(self, state: str, questions: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
         t0 = time.perf_counter()
         raw = self._agent.predict(state, questions)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        # Normalize official output into the uniform response shape expected by Sentinel.
         return {
             "backend": self.name,
             "model": self.model_id,
@@ -75,6 +84,7 @@ class OnnxBackend(DecisionBackend):
         self._np = np
         self.model_path = model_path
         sess_opts = ort.SessionOptions()
+        # Keep thread count bounded so sidecar bursts don't starve co-located workloads.
         sess_opts.intra_op_num_threads = intra_op_threads
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         self._session = ort.InferenceSession(
@@ -91,6 +101,8 @@ class OnnxBackend(DecisionBackend):
         for qname, spec in questions.items():
             qtype = spec["type"]
             criteria: List[str] = spec.get("criteria", ["no", "yes"])
+            # LAYA scores candidate options dynamically by placing one [MASK] token
+            # in front of each option, then reading the hidden states at those [MASK] slots.
             prompt_parts = [f"Question: {spec['instructions']}"]
             for opt in criteria:
                 prompt_parts.append(f"{mask_token} {opt}")
@@ -115,6 +127,7 @@ class OnnxBackend(DecisionBackend):
             else:
                 raw_scores = [float(logits[i % len(logits)].mean()) for i in range(len(criteria))]
 
+            # Softmax converts raw per-option scores into a calibrated probability distribution.
             probs = _softmax(raw_scores)
             prob_map = {opt: round(p, 4) for opt, p in zip(criteria, probs)}
             best_idx = max(range(len(criteria)), key=lambda idx: probs[idx])
@@ -151,7 +164,11 @@ class OnnxBackend(DecisionBackend):
 
 
 class HeuristicBackend(DecisionBackend):
-    """Deterministic calibrated backend for offline development, CI, and smoke tests."""
+    """Deterministic calibrated backend for offline development, CI, and smoke tests.
+
+    Emits the exact same `answers` structure and calibrated probabilities as LAYA
+    so PolicyGate, Executors, and end-to-end webhook tests can run with zero ML weights.
+    """
 
     name = "heuristic"
 
@@ -159,6 +176,7 @@ class HeuristicBackend(DecisionBackend):
         t0 = time.perf_counter()
         lower = state.lower()
 
+        # Route to Security vs Ops rubric based on which schema keys are requested.
         if "threat_class" in questions:
             answers = self._decide_security(lower, questions)
         else:
@@ -173,6 +191,8 @@ class HeuristicBackend(DecisionBackend):
         }
 
     def _decide_ops(self, lower: str, questions: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        # Default conservative fallback: when evidence is ambiguous, keep auto_safe low
+        # so PolicyGate routes the incident to human alerting instead of mutating pods.
         root_cause = "unknown"
         rc_conf = 0.62
         action = "alert_only"
@@ -181,6 +201,8 @@ class HeuristicBackend(DecisionBackend):
         severity = "Medium"
         sev_conf = 0.72
 
+        # Precedence order matters: node-level hardware faults > bad recent rollout >
+        # OOM/saturation > non-fixable config/upstream outage > transient probe flake.
         if any(k in lower for k in ("diskpressure", "memorypressure", "pidpressure", "kernel deadlock", "node_unhealthy", "notready", "containerd hang")):
             root_cause, rc_conf = "node_unhealthy", 0.94
             action, act_conf = "cordon_node", 0.94
@@ -361,6 +383,7 @@ def _normalize_answers(raw_answers: Dict[str, Any], questions: Dict[str, Dict[st
 
 
 def create_backend(name: Optional[str] = None) -> DecisionBackend:
+    """Instantiate the configured LAYA backend (`onnx`, `laya`, or `heuristic`)."""
     backend_name = (name or os.getenv("LAYA_BACKEND", "heuristic")).strip().lower()
     if backend_name == "laya":
         return LayaBackend(model_id=os.getenv("LAYA_MODEL_ID", "convaiinnovations/laya"))
