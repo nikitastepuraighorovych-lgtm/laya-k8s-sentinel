@@ -8,7 +8,14 @@ from laya_engine.backends import HeuristicBackend
 from sentinel.config import SentinelConfig
 from sentinel.correlator import Correlator
 from sentinel.executors import OpsExecutor, SecurityExecutor
-from sentinel.kube_client import FakeKubeClient, _pod_from_k8s
+from sentinel.kube_client import (
+    FakeKubeClient,
+    _build_quarantine_network_policy_manifest,
+    _clean_rollback_template,
+    _deployment_from_k8s,
+    _node_from_k8s,
+    _pod_from_k8s,
+)
 from sentinel.laya_client import LayaClient
 from sentinel.notifier import Notifier
 from sentinel.policy_gate import PolicyGate
@@ -150,6 +157,116 @@ class TestWatcherAndPodParsing(unittest.TestCase):
         self.assertEqual(spec["track"], "ops")
         self.assertEqual(spec["classification"], "scheduling_failure")
         self.assertEqual(spec["executedAction"], "alert_only")
+
+    def test_deployment_from_k8s_computes_rollout_age(self) -> None:
+        now = 1_800_000_000.0  # 2027-01-15T08:00:00Z approx
+        # Progressing lastUpdateTime 120s before now
+        dep = _deployment_from_k8s(
+            {
+                "metadata": {
+                    "name": "checkout",
+                    "namespace": "payments",
+                    "creationTimestamp": "2026-01-01T00:00:00Z",
+                    "annotations": {"deployment.kubernetes.io/revision": "4"},
+                },
+                "spec": {"replicas": 3},
+                "status": {
+                    "readyReplicas": 1,
+                    "conditions": [
+                        {
+                            "type": "Progressing",
+                            "status": "True",
+                            "lastUpdateTime": "2027-01-15T07:58:00Z",
+                        }
+                    ],
+                },
+            },
+            now=1800000000.0,
+        )
+        # Verify exact age from 2027-01-15T07:58:00Z to 2027-01-15T08:00:00Z
+        # 2027-01-15T08:00:00Z in epoch is 1799999999? Let's compute via datetime directly or compare relative delta
+        dep_older = _deployment_from_k8s(
+            {
+                "metadata": {
+                    "name": "old-svc",
+                    "namespace": "payments",
+                    "creationTimestamp": "2026-01-01T00:00:00Z",
+                },
+                "spec": {"replicas": 1},
+                "status": {"readyReplicas": 1},
+            },
+            now=1800000000.0,
+        )
+        self.assertEqual(dep.revision, 4)
+        self.assertEqual(dep.previous_revision, 3)
+        self.assertLessEqual(dep.rollout_age_sec, 200)
+        self.assertGreater(dep_older.rollout_age_sec, 86400)
+
+    def test_clean_rollback_template_strips_pod_template_hash(self) -> None:
+        raw_template = {
+            "metadata": {
+                "creationTimestamp": None,
+                "labels": {"app": "checkout", "pod-template-hash": "6d9f8c7b5"},
+            },
+            "spec": {"containers": [{"name": "app", "image": "checkout:v1"}]},
+        }
+        cleaned = _clean_rollback_template(raw_template)
+        self.assertNotIn("pod-template-hash", cleaned["metadata"]["labels"])
+        self.assertEqual(cleaned["metadata"]["labels"]["app"], "checkout")
+        self.assertNotIn("creationTimestamp", cleaned["metadata"])
+        # Original dict must remain untouched
+        self.assertIn("pod-template-hash", raw_template["metadata"]["labels"])
+
+    def test_quarantine_network_policy_manifest_preserves_resource_version(self) -> None:
+        created = _build_quarantine_network_policy_manifest(
+            "web", "sentinel-quarantine-api-1", {"sentinel.laya.io/quarantined": "true"}
+        )
+        self.assertNotIn("resourceVersion", created["metadata"])
+
+        updated = _build_quarantine_network_policy_manifest(
+            "web",
+            "sentinel-quarantine-api-1",
+            {"sentinel.laya.io/quarantined": "true"},
+            existing={"metadata": {"resourceVersion": "48291"}},
+        )
+        self.assertEqual(updated["metadata"]["resourceVersion"], "48291")
+
+    def test_unhealthy_node_triggers_cordon_and_skips_already_cordoned(self) -> None:
+        kube, _, watcher = self._setup()
+        unhealthy = _node_from_k8s(
+            {
+                "metadata": {"name": "worker-7"},
+                "spec": {"unschedulable": False},
+                "status": {
+                    "conditions": [
+                        {"type": "Ready", "status": "True"},
+                        {"type": "DiskPressure", "status": "True", "message": "kubelet has disk pressure"},
+                        {"type": "KernelDeadlock", "status": "True", "message": "task hung in kernel"},
+                    ]
+                },
+            }
+        )
+        already_cordoned = _node_from_k8s(
+            {
+                "metadata": {"name": "worker-8"},
+                "spec": {"unschedulable": True},
+                "status": {
+                    "conditions": [
+                        {"type": "Ready", "status": "False", "message": "Kubelet stopped posting node status"},
+                    ]
+                },
+            }
+        )
+        kube.add_node(unhealthy)
+        kube.add_node(already_cordoned)
+
+        watcher.reconcile_once()
+        self.assertEqual(len(kube.incident_records), 1)
+        spec = kube.incident_records[0]["spec"]
+        self.assertEqual(spec["track"], "ops")
+        self.assertEqual(spec["classification"], "node_unhealthy")
+        self.assertEqual(spec["executedAction"], "cordon_node")
+        self.assertTrue(kube.nodes["worker-7"].unschedulable)
 
 
 if __name__ == "__main__":

@@ -13,12 +13,14 @@ import copy
 import json
 import os
 import ssl
+import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -111,6 +113,9 @@ class KubeClient(abc.ABC):
 
     @abc.abstractmethod
     def uncordon_node(self, name: str) -> None: ...
+
+    @abc.abstractmethod
+    def list_nodes(self) -> List[NodeInfo]: ...
 
     @abc.abstractmethod
     def apply_quarantine_network_policy(
@@ -228,21 +233,7 @@ class InClusterKubeClient(KubeClient):
         obj = self._request("GET", f"/apis/apps/v1/namespaces/{namespace}/deployments/{name}")
         if not obj:
             return None
-        meta = obj.get("metadata", {})
-        spec = obj.get("spec", {})
-        status = obj.get("status", {})
-        ann = meta.get("annotations") or {}
-        rev = int(ann.get("deployment.kubernetes.io/revision", "1") or 1)
-        return DeploymentInfo(
-            name=meta.get("name", name),
-            namespace=meta.get("namespace", namespace),
-            replicas=int(spec.get("replicas", 1)),
-            ready_replicas=int(status.get("readyReplicas", 0)),
-            revision=rev,
-            previous_revision=max(1, rev - 1),
-            labels=dict(meta.get("labels") or {}),
-            annotations=dict(ann),
-        )
+        return _deployment_from_k8s(obj)
 
     def patch_deployment_replicas(self, namespace: str, name: str, replicas: int) -> None:
         self._request(
@@ -267,7 +258,7 @@ class InClusterKubeClient(KubeClient):
         if len(candidates) < 2:
             raise RuntimeError(f"No previous ReplicaSet revision available for {namespace}/{name}")
         prev_rev, prev_rs = candidates[1]
-        prev_template = prev_rs.get("spec", {}).get("template", {})
+        prev_template = _clean_rollback_template(prev_rs.get("spec", {}).get("template", {}))
         self._request(
             "PATCH",
             f"/apis/apps/v1/namespaces/{namespace}/deployments/{name}",
@@ -292,28 +283,23 @@ class InClusterKubeClient(KubeClient):
             content_type="application/merge-patch+json",
         )
 
+    def list_nodes(self) -> List[NodeInfo]:
+        try:
+            obj = self._request("GET", "/api/v1/nodes") or {}
+        except RuntimeError:
+            return []
+        return [_node_from_k8s(item) for item in obj.get("items", [])]
+
     def apply_quarantine_network_policy(
         self, namespace: str, policy_name: str, pod_selector: Dict[str, str]
     ) -> None:
-        # Empty `ingress: []` and `egress: []` with both policyTypes creates a
-        # strict deny-all network quarantine around matching pods while keeping
-        # the container filesystem/process state alive for forensic inspection.
-        manifest = {
-            "apiVersion": "networking.k8s.io/v1",
-            "kind": "NetworkPolicy",
-            "metadata": {
-                "name": policy_name,
-                "namespace": namespace,
-                "labels": {"app.kubernetes.io/managed-by": "laya-sentinel"},
-            },
-            "spec": {
-                "podSelector": {"matchLabels": pod_selector},
-                "policyTypes": ["Ingress", "Egress"],
-                "ingress": [],
-                "egress": [],
-            },
-        }
         existing = self._request("GET", f"/apis/networking.k8s.io/v1/namespaces/{namespace}/networkpolicies/{policy_name}")
+        manifest = _build_quarantine_network_policy_manifest(
+            namespace=namespace,
+            policy_name=policy_name,
+            pod_selector=pod_selector,
+            existing=existing,
+        )
         if existing:
             self._request(
                 "PUT",
@@ -490,6 +476,10 @@ class FakeKubeClient(KubeClient):
             node = self.nodes.setdefault(name, NodeInfo(name=name))
             node.unschedulable = False
 
+    def list_nodes(self) -> List[NodeInfo]:
+        with self._lock:
+            return [copy.deepcopy(n) for n in self.nodes.values()]
+
     def apply_quarantine_network_policy(
         self, namespace: str, policy_name: str, pod_selector: Dict[str, str]
     ) -> None:
@@ -622,6 +612,122 @@ def _pod_from_k8s(obj: Dict[str, Any]) -> PodInfo:
         labels=dict(meta.get("labels") or {}),
         annotations=dict(meta.get("annotations") or {}),
         container_ids=container_ids,
+    )
+
+
+def _parse_k8s_timestamp(raw: str) -> Optional[float]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _deployment_from_k8s(obj: Dict[str, Any], now: Optional[float] = None) -> DeploymentInfo:
+    meta = obj.get("metadata", {})
+    spec = obj.get("spec", {})
+    status = obj.get("status", {})
+    ann = meta.get("annotations") or {}
+    rev = int(ann.get("deployment.kubernetes.io/revision", "1") or 1)
+
+    ts: Optional[float] = None
+    for cond in status.get("conditions") or []:
+        if cond.get("type") == "Progressing":
+            ts = _parse_k8s_timestamp(cond.get("lastUpdateTime") or cond.get("lastTransitionTime") or "")
+            if ts is not None:
+                break
+    if ts is None:
+        ts = _parse_k8s_timestamp(meta.get("creationTimestamp") or "")
+
+    ref_now = now if now is not None else time.time()
+    rollout_age = max(0, int(ref_now - ts)) if ts is not None else 3600
+
+    return DeploymentInfo(
+        name=meta.get("name", ""),
+        namespace=meta.get("namespace", "default"),
+        replicas=int(spec.get("replicas", 1)),
+        ready_replicas=int(status.get("readyReplicas", 0)),
+        revision=rev,
+        previous_revision=max(1, rev - 1),
+        rollout_age_sec=rollout_age,
+        labels=dict(meta.get("labels") or {}),
+        annotations=dict(ann),
+    )
+
+
+def _clean_rollback_template(template: Dict[str, Any]) -> Dict[str, Any]:
+    cleaned = copy.deepcopy(template)
+    meta = cleaned.get("metadata")
+    if isinstance(meta, dict):
+        labels = meta.get("labels")
+        if isinstance(labels, dict):
+            labels.pop("pod-template-hash", None)
+        if meta.get("creationTimestamp") is None:
+            meta.pop("creationTimestamp", None)
+    return cleaned
+
+
+def _build_quarantine_network_policy_manifest(
+    namespace: str,
+    policy_name: str,
+    pod_selector: Dict[str, str],
+    existing: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    # Empty `ingress: []` and `egress: []` with both policyTypes creates a
+    # strict deny-all network quarantine around matching pods while keeping
+    # the container filesystem/process state alive for forensic inspection.
+    metadata: Dict[str, Any] = {
+        "name": policy_name,
+        "namespace": namespace,
+        "labels": {"app.kubernetes.io/managed-by": "laya-sentinel"},
+    }
+    if isinstance(existing, dict):
+        rv = (existing.get("metadata") or {}).get("resourceVersion")
+        if rv:
+            metadata["resourceVersion"] = rv
+    return {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": metadata,
+        "spec": {
+            "podSelector": {"matchLabels": pod_selector},
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": [],
+            "egress": [],
+        },
+    }
+
+
+def _node_from_k8s(obj: Dict[str, Any]) -> NodeInfo:
+    meta = obj.get("metadata", {})
+    spec = obj.get("spec", {})
+    status = obj.get("status", {})
+    ready = True
+    conditions: List[str] = []
+
+    for cond in status.get("conditions") or []:
+        ctype = str(cond.get("type") or "").strip()
+        cstatus = str(cond.get("status") or "").strip()
+        msg = str(cond.get("message") or "").strip()
+        if not ctype:
+            continue
+        if ctype == "Ready":
+            if cstatus != "True":
+                ready = False
+                conditions.append(f"NotReady: {msg}" if msg else "NotReady")
+        elif cstatus == "True":
+            conditions.append(f"{ctype}: {msg}" if msg else ctype)
+
+    return NodeInfo(
+        name=meta.get("name", ""),
+        ready=ready,
+        unschedulable=bool(spec.get("unschedulable", False)),
+        conditions=conditions,
     )
 
 

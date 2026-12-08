@@ -8,13 +8,14 @@ Runs on a daemon thread alongside the HTTP webhook server so the sentinel detect
 
 from __future__ import annotations
 
+import sys
 import threading
 from typing import Optional
 
 from sentinel.config import SentinelConfig
 from sentinel.correlator import Correlator, Signal
 from sentinel.executors import OpsExecutor, SecurityExecutor
-from sentinel.kube_client import KubeClient, PodInfo
+from sentinel.kube_client import KubeClient, NodeInfo, PodInfo
 
 FAILING_REASONS = {
     "CrashLoopBackOff",
@@ -65,8 +66,8 @@ class ClusterWatcher:
         while not self._stop_event.is_set():
             try:
                 self.reconcile_once()
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[sentinel] watcher reconcile error: {exc}", file=sys.stderr, flush=True)
             self._stop_event.wait(self.config.watch_interval_seconds)
 
     def reconcile_once(self) -> None:
@@ -92,6 +93,29 @@ class ClusterWatcher:
                 )
                 if self.correlator.should_process(sig):
                     self.ops_executor.handle(sig)
+
+        for node in self.kube.list_nodes():
+            self._inspect_node(node)
+
+    def _inspect_node(self, node: NodeInfo) -> None:
+        if node.unschedulable or (node.ready and not node.conditions):
+            return
+        conditions = list(node.conditions)
+        if not node.ready and not any(c.startswith("NotReady") for c in conditions):
+            conditions.insert(0, "NotReady")
+        reason = conditions[0].split(":", 1)[0].strip() if conditions else "NodeUnhealthy"
+        ops_sig = Signal(
+            track="ops",
+            namespace="default",
+            workload=node.name,
+            workload_kind="Node",
+            pod="",
+            node=node.name,
+            reason=reason or "NodeUnhealthy",
+            details=" ".join(conditions),
+        )
+        if self.correlator.should_process(ops_sig):
+            self.ops_executor.handle(ops_sig)
 
     def _inspect_pod(self, pod: PodInfo) -> None:
         # 1. Control-plane security check: unexpected privileged pod outside protected namespaces
