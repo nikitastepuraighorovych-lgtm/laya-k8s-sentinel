@@ -14,9 +14,14 @@ spec:
       {{- include "laya-sentinel.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
+      {{- if or .Values.sentinel.enabled .Values.podAnnotations }}
       annotations:
+        {{- if .Values.sentinel.enabled }}
+        checksum/sentinel-policy: {{ include (print $.Template.BasePath "/policy-configmap.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- end }}
       labels:
         {{- include "laya-sentinel.labels" . | nindent 8 }}
@@ -150,6 +155,7 @@ spec:
             {{- end }}
           {{- end }}
         {{- range .Values.sidecarContainers }}
+        {{- if kindIs "map" . }}
         - name: {{ .name }}
           {{- with .securityContext }}
           securityContext:
@@ -189,6 +195,7 @@ spec:
           volumeMounts:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+        {{- end }}
         {{- end }}
       {{- if or .Values.persistence.enabled .Values.sharedVolume.enabled .Values.configMap.enabled .Values.secret.enabled .Values.sentinel.enabled .Values.volumes }}
       volumes:

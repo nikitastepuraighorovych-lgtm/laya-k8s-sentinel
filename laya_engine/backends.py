@@ -213,7 +213,7 @@ class HeuristicBackend(DecisionBackend):
             action, act_conf = "rollback_revision", 0.93
             auto_safe = 0.93
             severity, sev_conf = "High", 0.90
-        elif any(k in lower for k in ("oomkilled", "exit_code=137", "out of memory", "memory_pct=9")):
+        elif any(k in lower for k in ("oomkilled", "oom_killed=true", "exit_code=137", "out of memory", "memory_pct=9")):
             root_cause, rc_conf = "resource_exhaustion", 0.92
             action, act_conf = "restart_pod", 0.90
             auto_safe = 0.91

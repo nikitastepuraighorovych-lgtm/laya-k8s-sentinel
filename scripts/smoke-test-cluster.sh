@@ -18,8 +18,15 @@ RELEASE="laya-sentinel"
 NS="autopilot-system"
 DEMO_NS="demo-sentinel-smoke"
 IMAGE_REPO="${IMAGE_REPO:-laya-sentinel-controller}"
-IMAGE_TAG="${IMAGE_TAG:-0.1.0}"
 SKIP_BUILD="${SKIP_BUILD:-false}"
+if [[ -z "${IMAGE_TAG:-}" ]]; then
+  if [[ "$SKIP_BUILD" == "true" ]]; then
+    IMAGE_TAG="0.1.0"
+  else
+    # Unique tag per build so minikube/kind never serves a stale cached image
+    IMAGE_TAG="smoke-$(date +%s)"
+  fi
+fi
 KEEP_DEMO="${KEEP_DEMO:-false}"
 ALLOW_NON_LOCAL_CLUSTER="${ALLOW_NON_LOCAL_CLUSTER:-false}"
 
@@ -73,7 +80,7 @@ helm upgrade --install "$RELEASE" "$CHART_DIR" \
   --set "image.pullPolicy=IfNotPresent" \
   --set "sentinel.mode=alert-only" \
   --set "sentinel.layaMode=inprocess" \
-  --set "sidecarContainers={}" \
+  --set-json "sidecarContainers=[]" \
   --set "falco.enabled=false" \
   --set "node-problem-detector.enabled=false" \
   --set "metrics-server.enabled=false" \

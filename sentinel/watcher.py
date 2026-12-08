@@ -69,7 +69,7 @@ class ClusterWatcher:
         pods = self.kube.list_pods()
         # Feed total unique workload count into PolicyGate so the global circuit
         # breaker computes an accurate cluster-wide failure ratio.
-        workloads = {(p.namespace, p.owner_name or p.name) for p in pods}
+        workloads = {(p.namespace, p.owner_name or p.name) for p in pods if p.phase != "Succeeded"}
         self.policy_gate.update_total_workloads(len(workloads))
 
         for pod in pods:
@@ -110,8 +110,15 @@ class ClusterWatcher:
             if self.correlator.should_process(sec_sig):
                 self.security_executor.handle(sec_sig)
 
-        # 2. Operational failure check
-        if pod.oom_killed or pod.reason in FAILING_REASONS or pod.restart_count >= 3:
+        # 2. Operational failure check (ignore completed Job pods and healthy restarted pods)
+        if pod.phase == "Succeeded":
+            return
+        is_actively_failing = (
+            pod.oom_killed
+            or pod.reason in FAILING_REASONS
+            or (pod.restart_count >= 3 and (not pod.ready or pod.phase != "Running"))
+        )
+        if is_actively_failing:
             logs = self.kube.get_pod_logs(pod.namespace, pod.name, tail_lines=5)
             rollout_age: Optional[int] = None
             if pod.owner_kind == "Deployment" and pod.owner_name:

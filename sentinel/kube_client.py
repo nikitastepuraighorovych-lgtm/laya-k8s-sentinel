@@ -29,6 +29,7 @@ class PodInfo:
     namespace: str
     node_name: str = ""
     phase: str = "Running"
+    ready: bool = True
     owner_kind: str = "Deployment"
     owner_name: str = ""
     restart_count: int = 0
@@ -539,6 +540,7 @@ def _pod_from_k8s(obj: Dict[str, Any]) -> PodInfo:
 
     restarts = 0
     oom = False
+    phase = status.get("phase", "Unknown")
     reason = status.get("reason", "") or ""
     privileged = False
     image = ""
@@ -547,21 +549,37 @@ def _pod_from_k8s(obj: Dict[str, Any]) -> PodInfo:
         image = containers[0].get("image", "")
         privileged = any((c.get("securityContext") or {}).get("privileged", False) for c in containers)
 
-    for cs in status.get("containerStatuses", []):
+    container_statuses = status.get("containerStatuses") or []
+    pod_ready = (
+        phase == "Running"
+        and bool(container_statuses)
+        and all(bool(cs.get("ready", False)) for cs in container_statuses)
+    )
+
+    for cs in container_statuses:
         restarts += int(cs.get("restartCount", 0))
         waiting = (cs.get("state") or {}).get("waiting") or {}
-        term = (cs.get("lastState") or {}).get("terminated") or {}
-        if term.get("reason") == "OOMKilled" or term.get("exitCode") == 137:
+        curr_term = (cs.get("state") or {}).get("terminated") or {}
+        last_term = (cs.get("lastState") or {}).get("terminated") or {}
+        # Only report OOMKilled when currently terminated with OOMKilled or still not ready after one;
+        # ignore historical SIGKILL exitCode=137 from normal node/minikube restarts once healthy.
+        if curr_term.get("reason") == "OOMKilled" or (
+            not cs.get("ready", False) and last_term.get("reason") == "OOMKilled"
+        ):
             oom = True
-            reason = reason or "OOMKilled"
         if waiting.get("reason"):
             reason = waiting["reason"]
+        elif curr_term.get("reason") and phase != "Succeeded":
+            reason = reason or curr_term["reason"]
+        elif oom:
+            reason = reason or "OOMKilled"
 
     return PodInfo(
         name=meta.get("name", ""),
         namespace=meta.get("namespace", "default"),
         node_name=spec.get("nodeName", ""),
-        phase=status.get("phase", "Unknown"),
+        phase=phase,
+        ready=pod_ready,
         owner_kind=owner_kind,
         owner_name=owner_name,
         restart_count=restarts,
