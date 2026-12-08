@@ -1,7 +1,7 @@
 PYTHON ?= /opt/homebrew/bin/python3.11
 CHART_DIR := charts/laya-sentinel
 
-.PHONY: test eval run-local helm-deps helm-lint helm-template docker-build
+.PHONY: test eval run-local helm-deps helm-lint helm-template docker-build smoke-cluster
 
 test:
 	$(PYTHON) -m unittest discover -s tests -v
@@ -25,3 +25,6 @@ helm-template:
 docker-build:
 	docker build -f laya_engine/Dockerfile -t laya-sentinel-engine:0.1.0 .
 	docker build -f sentinel/Dockerfile -t laya-sentinel-controller:0.1.0 .
+
+smoke-cluster:
+	./scripts/smoke-test-cluster.sh
