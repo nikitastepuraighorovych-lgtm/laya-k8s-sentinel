@@ -171,6 +171,9 @@ Q_LABEL2=$(kubectl get pod "$POD2" -n "$DEMO_NS" -o jsonpath='{.metadata.labels.
 [[ -z "$Q_LABEL2" ]] || fail "Critical pod ${POD2} should not have been quarantined"
 pass "Tier-0 shield protected critical pod ${POD2} from Self-DoS"
 
+# Remove critical label before Drill 3 so Ops restart_pod is allowed
+kubectl label pod "$POD2" -n "$DEMO_NS" sentinel.laya.io/critical- >/dev/null
+
 # ---------------------------------------------------------------------------
 # 7. Check 5: Ops Alertmanager OOMKilled -> restart_pod + IncidentRecord CRD
 # ---------------------------------------------------------------------------

@@ -26,4 +26,4 @@ docker-build:
 	docker build -f sentinel/Dockerfile -t laya-sentinel-controller:0.1.0 .
 
 smoke-cluster:
-	./scripts/smoke-test-cluster.sh
+	bash ./scripts/smoke-test-cluster.sh
