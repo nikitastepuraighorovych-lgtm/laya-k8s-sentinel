@@ -1,0 +1,145 @@
+name: CI & Publish Images
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      preload_model:
+        description: "Pre-bake convaiinnovations/laya weights into laya-sentinel-engine"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run heuristic evaluation suite
+        run: python3 evals/run_eval.py --backend heuristic
+
+      - name: Validate shell scripts
+        run: bash -n scripts/*.sh
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Build Helm dependencies and lint chart
+        run: |
+          helm dependency build charts/laya-sentinel
+          helm lint charts/laya-sentinel
+          helm template sentinel charts/laya-sentinel > /dev/null
+          helm template sentinel charts/laya-sentinel --set sentinel.mode=alert-only > /dev/null
+
+  publish-images:
+    needs: test-and-lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: controller
+            image: laya-sentinel-controller
+            dockerfile: sentinel/Dockerfile
+          - name: engine
+            image: laya-sentinel-engine
+            dockerfile: laya_engine/Dockerfile
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read Chart appVersion
+        id: chart
+        run: |
+          APP_VERSION=$(python3 - <<'PY'
+          import re
+          text = open("charts/laya-sentinel/Chart.yaml", encoding="utf-8").read()
+          match = re.search(r'^appVersion:\s*["\']?([^"\'\s]+)', text, re.M)
+          print(match.group(1) if match else "0.1.0")
+          PY
+          )
+          echo "app_version=${APP_VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Configure Docker build arguments
+        id: args
+        run: |
+          if [ "${{ matrix.name }}" = "engine" ]; then
+            PRELOAD="true"
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              PRELOAD="${{ inputs.preload_model }}"
+            fi
+            {
+              echo "build_args<<EOF"
+              echo "BUILD_BACKEND=laya"
+              echo "PRELOAD_MODEL=${PRELOAD}"
+              echo "EOF"
+            } >> "${GITHUB_OUTPUT}"
+          else
+            echo "build_args=" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata and tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ steps.chart.outputs.app_version }},enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=laya-k8s-sentinel ${{ matrix.name }} image
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: ${{ steps.args.outputs.build_args }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=min,scope=${{ matrix.name }}
+          provenance: false

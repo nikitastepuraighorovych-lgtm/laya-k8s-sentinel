@@ -108,8 +108,8 @@ class Correlator:
             parts.append("oom_killed=true")
         if signal.privileged:
             parts.append("privileged=true")
-        if signal.recent_rollout_age_sec is not None:
-            parts.append(f"rollout_age_sec={signal.recent_rollout_age_sec}")
+        if signal.recent_rollout_age_sec is not None and signal.recent_rollout_age_sec <= 600:
+            parts.append(f"recent_rollout=true rollout_age_sec={signal.recent_rollout_age_sec}")
         if signal.details:
             parts.append(f"details={_clean_field(signal.details, 180)}")
         # Untrusted command-line arguments and log snippets are strictly capped BEFORE assembly

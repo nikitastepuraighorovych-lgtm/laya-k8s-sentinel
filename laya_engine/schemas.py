@@ -23,31 +23,31 @@ OPS_QUESTIONS: Dict[str, Dict[str, Any]] = {
     "root_cause": {
         "type": "choice",
         "instructions": "Classify the primary operational root cause of this Kubernetes incident digest.",
-        "criteria": [
-            "bad_rollout",
-            "resource_exhaustion",
-            "transient_flake",
-            "dependency_outage",
-            "node_unhealthy",
-            "config_error",
-            "unknown",
-        ],
+        "criteria": {
+            "bad_rollout": "Crash right after a recent release rollout",
+            "resource_exhaustion": "Out of memory OOMKilled, high CPU, or traffic saturation",
+            "node_unhealthy": "Host node disk pressure, PID pressure, or kernel deadlock",
+            "config_error": "ImagePullBackOff, missing secret, or invalid container config",
+            "dependency_outage": "Database unavailable, DNS lookup failure, or connection refused",
+            "transient_flake": "Single transient probe failure with zero restarts",
+            "unknown": "Unexplained segfault or unknown application error",
+        },
     },
     "recommended_action": {
         "type": "choice",
         "instructions": "Select the safest minimal remediation action from the allowed playbook catalog.",
-        "criteria": [
-            "wait",
-            "restart_pod",
-            "rollback_revision",
-            "scale_replicas",
-            "cordon_node",
-            "alert_only",
-        ],
+        "criteria": {
+            "wait": "Do nothing yet for a transient single probe flake",
+            "restart_pod": "Delete pod to recover from OOMKill or memory leak",
+            "rollback_revision": "Roll back deployment after a bad recent rollout",
+            "scale_replicas": "Add replicas to relieve CPU throttling or traffic spike",
+            "cordon_node": "Cordon unhealthy node experiencing disk or kernel pressure",
+            "alert_only": "Alert humans for config errors, upstream outages, or unknowns",
+        },
     },
     "auto_safe": {
         "type": "noul",
-        "instructions": "Is the recommended remediation action reversible and safe to execute autonomously without human intervention?",
+        "instructions": "Is this an active pod crash, resource exhaustion, or unhealthy node incident?",
     },
     "severity": {
         "type": "score",
@@ -62,32 +62,32 @@ SECURITY_QUESTIONS: Dict[str, Dict[str, Any]] = {
     "threat_class": {
         "type": "choice",
         "instructions": "Classify the runtime security or Kubernetes API threat in this sanitized telemetry digest.",
-        "criteria": [
-            "benign_noise",
-            "recon",
-            "cryptominer",
-            "reverse_shell_c2",
-            "secret_theft",
-            "priv_escalation",
-            "container_escape",
-        ],
+        "criteria": {
+            "reverse_shell_c2": "Interactive bash, nc, or socat reverse shell to remote IP",
+            "cryptominer": "Cryptocurrency miner xmrig, kdevtmpfsi, or mining pool",
+            "secret_theft": "Reading /etc/shadow, service tokens, or AWS credentials",
+            "priv_escalation": "Setuid chmod or Kubernetes cluster-admin role binding",
+            "container_escape": "Privileged container breakout, nsenter, or insmod kernel module",
+            "recon": "Port scanning with nmap or kubectl RBAC permission check",
+            "benign_noise": "Normal apt-get package install or scheduled pg_dump backup job",
+        },
     },
     "containment_action": {
         "type": "choice",
         "instructions": "Select the appropriate autonomous containment action prioritizing network isolation and forensic preservation.",
-        "criteria": [
-            "suppress",
-            "monitor",
-            "network_quarantine",
-            "snapshot_and_kill",
-            "quarantine_workload",
-            "cordon_node",
-            "alert_only",
-        ],
+        "criteria": {
+            "suppress": "Ignore benign expected container or controller noise",
+            "monitor": "Observe and log low-impact reconnaissance activity",
+            "network_quarantine": "Isolate pod network via NetworkPolicy preserving live forensics",
+            "snapshot_and_kill": "Capture pod logs and terminate confirmed cryptominer pod",
+            "quarantine_workload": "Scale compromised workload to zero after privilege escalation",
+            "cordon_node": "Cordon host node after container escape or kernel tampering",
+            "alert_only": "Notify security team without automated workload mutation",
+        },
     },
     "is_true_positive": {
         "type": "noul",
-        "instructions": "Does this telemetry represent a genuine malicious security threat rather than benign operational noise?",
+        "instructions": "Is this a malicious security attack or unauthorized intrusion?",
     },
     "severity": {
         "type": "score",
@@ -114,3 +114,41 @@ def sanitize_digest(text: str, max_chars: int = 1200) -> str:
     if len(cleaned) > max_chars:
         cleaned = cleaned[:max_chars].rstrip() + " [truncated]"
     return cleaned
+
+
+OPS_ACTION_PLAYBOOK: Dict[str, str] = {
+    "bad_rollout": "rollback_revision",
+    "node_unhealthy": "cordon_node",
+    "config_error": "alert_only",
+    "dependency_outage": "alert_only",
+    "transient_flake": "wait",
+    "unknown": "alert_only",
+}
+
+SECURITY_ACTION_PLAYBOOK: Dict[str, str] = {
+    "benign_noise": "suppress",
+    "recon": "monitor",
+    "reverse_shell_c2": "network_quarantine",
+    "secret_theft": "network_quarantine",
+    "cryptominer": "snapshot_and_kill",
+    "priv_escalation": "quarantine_workload",
+    "container_escape": "cordon_node",
+}
+
+_CPU_SATURATION_HINTS = ("cpu_throttled", "highlatency", "high_latency", "traffic_spike", "saturation")
+_MEMORY_OOM_HINTS = ("oomkilled", "oom_killed=true", "exit_code=137", "out of memory", "memory_pct=")
+
+
+def resolve_ops_action(root_cause: str, digest: str) -> str:
+    """Deterministically map a classified operational root cause to its playbook action."""
+    if root_cause == "resource_exhaustion":
+        lower = digest.lower()
+        if any(k in lower for k in _CPU_SATURATION_HINTS) and not any(k in lower for k in _MEMORY_OOM_HINTS):
+            return "scale_replicas"
+        return "restart_pod"
+    return OPS_ACTION_PLAYBOOK.get(root_cause, "alert_only")
+
+
+def resolve_security_action(threat_class: str) -> str:
+    """Deterministically map a classified security threat to its forensic-first playbook action."""
+    return SECURITY_ACTION_PLAYBOOK.get(threat_class, "alert_only")

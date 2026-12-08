@@ -97,6 +97,17 @@ class LayaRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
             return
 
+        if os.getenv("LAYA_QUIET_LOGS", "false").lower() != "true":
+            summary = {
+                k: (v.get("choice") or v.get("score") or v.get("noul"), v.get("probability"))
+                for k, v in (result.get("answers") or {}).items()
+            }
+            print(
+                f"[laya-engine] POST {self.path} backend={result.get('backend')} "
+                f"latency_ms={result.get('latency_ms')} answers={summary}",
+                flush=True,
+            )
+
         self._send_json(HTTPStatus.OK, result)
 
 

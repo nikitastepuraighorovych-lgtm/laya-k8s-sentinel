@@ -12,7 +12,7 @@ from laya_engine.server import create_server as create_laya_server
 from sentinel.config import SentinelConfig
 from sentinel.correlator import Correlator
 from sentinel.executors import OpsExecutor, SecurityExecutor
-from sentinel.kube_client import DeploymentInfo, FakeKubeClient, PodInfo
+from sentinel.kube_client import DeploymentInfo, FakeKubeClient, PodInfo, _pod_from_k8s
 from sentinel.laya_client import LayaClient
 from sentinel.notifier import MetricsRegistry, Notifier
 from sentinel.policy_gate import PolicyGate
@@ -122,6 +122,192 @@ class TestServerEndToEnd(unittest.TestCase):
             metrics_text = mresp.read().decode("utf-8")
         self.assertIn("sentinel_incidents_total", metrics_text)
         self.assertIn("sentinel_actions_total", metrics_text)
+
+    def test_falco_host_level_na_event_is_ignored(self) -> None:
+        before_netpols = dict(self.kube.network_policies)
+        payload = {
+            "rule": "Read sensitive file untrusted",
+            "priority": "Warning",
+            "output": "Sensitive file opened on host outside k8s pod",
+            "output_fields": {
+                "k8s.ns.name": "<NA>",
+                "k8s.pod.name": "<NA>",
+                "proc.cmdline": "cat /etc/shadow",
+                "fd.name": "/etc/shadow",
+            },
+        }
+        req = urllib.request.Request(
+            f"{self.ctrl_url}/webhook/falco",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            body = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(body.get("ignored"))
+        self.assertEqual(self.kube.network_policies, before_netpols)
+
+    def test_falco_read_sensitive_file_with_fd_name(self) -> None:
+        self.kube.add_pod(PodInfo(name="victim-shadow-1", namespace="prod", owner_name="victim-shadow"))
+        payload = {
+            "rule": "Read sensitive file untrusted",
+            "priority": "Warning",
+            "output": "Sensitive file opened for reading by non-trusted program",
+            "output_fields": {
+                "k8s.ns.name": "prod",
+                "k8s.pod.name": "victim-shadow-1",
+                "proc.cmdline": "cat",
+                "proc.args": "/etc/shadow",
+                "fd.name": "/etc/shadow",
+                "container.image.repository": "nginx",
+            },
+        }
+        req = urllib.request.Request(
+            f"{self.ctrl_url}/webhook/falco",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            body = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(body["executed_action"], "network_quarantine")
+        self.assertIn("prod/sentinel-quarantine-victim-shadow-1", self.kube.network_policies)
+
+    def test_falco_resolves_pod_by_container_id_when_k8s_fields_null(self) -> None:
+        pod = _pod_from_k8s(
+            {
+                "metadata": {
+                    "name": "victim-cid-1",
+                    "namespace": "demo-falco-live",
+                    "ownerReferences": [{"kind": "ReplicaSet", "name": "victim-66cc84fcf"}],
+                },
+                "spec": {"containers": [{"name": "nginx", "image": "nginx:1.27"}]},
+                "status": {
+                    "phase": "Running",
+                    "containerStatuses": [
+                        {
+                            "name": "nginx",
+                            "ready": True,
+                            "containerID": "docker://7bb06007199c4a82deadbeef",
+                        }
+                    ],
+                },
+            }
+        )
+        self.kube.add_pod(pod)
+
+        payload = {
+            "rule": "Read sensitive file untrusted",
+            "priority": "Warning",
+            "output": "Sensitive file opened for reading by non-trusted program",
+            "output_fields": {
+                "container.id": "7bb06007199c",
+                "k8s.ns.name": None,
+                "k8s.pod.name": None,
+                "proc.cmdline": "cat /etc/shadow",
+                "fd.name": "/etc/shadow",
+            },
+        }
+        req = urllib.request.Request(
+            f"{self.ctrl_url}/webhook/falco",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            body = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(body["namespace"], "demo-falco-live")
+        self.assertEqual(body["pod"], "victim-cid-1")
+        self.assertEqual(body["executed_action"], "network_quarantine")
+        self.assertIn("demo-falco-live/sentinel-quarantine-victim-cid-1", self.kube.network_policies)
+
+    def test_falco_ignores_sentinel_self_events_and_debounces_bursts(self) -> None:
+        self.kube.add_pod(
+            PodInfo(
+                name="laya-sentinel-abc",
+                namespace="autopilot-system",
+                owner_name="laya-sentinel",
+                labels={"app.kubernetes.io/name": "laya-sentinel"},
+            )
+        )
+        self_payload = {
+            "rule": "Contact K8S API Server From Container",
+            "priority": "Notice",
+            "output": "Contact K8S API Server From Container",
+            "output_fields": {
+                "k8s.ns.name": "autopilot-system",
+                "k8s.pod.name": "laya-sentinel-abc",
+                "proc.cmdline": "python3 -m sentinel.main",
+            },
+        }
+        req = urllib.request.Request(
+            f"{self.ctrl_url}/webhook/falco",
+            data=json.dumps(self_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            body = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(body.get("ignored"))
+
+        cp_payload = {
+            "rule": "Contact K8S API Server From Container",
+            "priority": "Notice",
+            "output": "Contact K8S API Server From Container",
+            "output_fields": {
+                "k8s.ns.name": "kube-system",
+                "k8s.pod.name": "coredns-1",
+                "proc.cmdline": "coredns",
+            },
+        }
+        req_cp = urllib.request.Request(
+            f"{self.ctrl_url}/webhook/falco",
+            data=json.dumps(cp_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_cp, timeout=5) as resp_cp:
+            self.assertEqual(resp_cp.status, 200)
+            body_cp = json.loads(resp_cp.read().decode("utf-8"))
+        self.assertTrue(body_cp.get("ignored"))
+
+        self.kube.add_pod(PodInfo(name="burst-pod-1", namespace="prod", owner_name="burst-app"))
+        burst_payload = {
+            "rule": "Read sensitive file untrusted",
+            "priority": "Warning",
+            "output": "Sensitive file opened",
+            "output_fields": {
+                "k8s.ns.name": "prod",
+                "k8s.pod.name": "burst-pod-1",
+                "proc.cmdline": "cat /etc/shadow",
+                "fd.name": "/etc/shadow",
+            },
+        }
+        req_b1 = urllib.request.Request(
+            f"{self.ctrl_url}/webhook/falco",
+            data=json.dumps(burst_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_b1, timeout=5) as resp_b1:
+            self.assertEqual(resp_b1.status, 200)
+            body_b1 = json.loads(resp_b1.read().decode("utf-8"))
+        self.assertEqual(body_b1["executed_action"], "network_quarantine")
+
+        req_b2 = urllib.request.Request(
+            f"{self.ctrl_url}/webhook/falco",
+            data=json.dumps(burst_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_b2, timeout=5) as resp_b2:
+            self.assertEqual(resp_b2.status, 200)
+            body_b2 = json.loads(resp_b2.read().decode("utf-8"))
+        self.assertTrue(body_b2.get("ignored"))
 
 
 if __name__ == "__main__":

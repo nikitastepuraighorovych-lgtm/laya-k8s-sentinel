@@ -1,0 +1,2 @@
+# Official convaiinnovations/laya package (CPU torch is installed in Dockerfile first)
+laya>=0.1.0

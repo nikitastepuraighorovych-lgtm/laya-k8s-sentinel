@@ -11,8 +11,8 @@ import urllib.request
 
 os.environ["LAYA_QUIET_LOGS"] = "true"
 
-from laya_engine.backends import HeuristicBackend, create_backend
-from laya_engine.schemas import sanitize_digest
+from laya_engine.backends import HeuristicBackend, LayaBackend, _normalize_answers, create_backend
+from laya_engine.schemas import OPS_QUESTIONS, SECURITY_QUESTIONS, sanitize_digest
 from laya_engine.server import create_server
 
 
@@ -114,6 +114,133 @@ class TestLayaEngineServer(unittest.TestCase):
     def test_factory_unknown_backend(self) -> None:
         with self.assertRaises(ValueError):
             create_backend("nonexistent")
+
+    def test_normalize_answers_handles_dict_criteria_and_aliases(self) -> None:
+        raw = {
+            "root_cause": {"choice": "bad_rollout", "confidence": 0.94, "probs": {"bad_rollout": 0.94}},
+            "recommended_action": {"choice": "rollback_revision", "probs": {"rollback_revision": 0.92}},
+            "auto_safe": {"noul": {"yes": 0.91}},
+            "severity": {"score": "High", "probability": 0.89},
+        }
+        norm = _normalize_answers(raw, OPS_QUESTIONS)
+        self.assertEqual(norm["root_cause"]["choice"], "bad_rollout")
+        self.assertAlmostEqual(norm["root_cause"]["probability"], 0.94)
+        self.assertEqual(norm["recommended_action"]["choice"], "rollback_revision")
+        self.assertAlmostEqual(norm["recommended_action"]["probability"], 0.92)
+        self.assertAlmostEqual(norm["auto_safe"]["noul"], 0.91)
+        self.assertEqual(norm["severity"]["score"], "High")
+
+    def test_laya_backend_derives_playbook_actions_without_contradictions(self) -> None:
+        class _FakeAgent:
+            def __init__(self, answers: dict) -> None:
+                self.answers = answers
+                self.seen_questions: dict = {}
+
+            def predict(self, state: str, questions: dict) -> dict:
+                self.seen_questions = questions
+                return {"answers": self.answers}
+
+        backend = object.__new__(LayaBackend)
+        backend.model_id = "fake/laya"
+
+        # 1. Ops: bad_rollout -> rollback_revision
+        ops_agent = _FakeAgent({
+            "root_cause": {"choice": "bad_rollout", "probability": 0.91},
+            "auto_safe": {"noul": 0.88},
+            "severity": {"score": "High", "probability": 0.85},
+        })
+        backend._agent = ops_agent
+        res = backend.predict("reason=CrashLoopBackOff recent_rollout=true", OPS_QUESTIONS)
+        self.assertNotIn("recommended_action", ops_agent.seen_questions)
+        self.assertEqual(res["answers"]["recommended_action"]["choice"], "rollback_revision")
+        self.assertAlmostEqual(res["answers"]["recommended_action"]["probability"], 0.91)
+
+        # 2. Ops: resource_exhaustion with cpu_throttled -> scale_replicas
+        cpu_agent = _FakeAgent({
+            "root_cause": {"choice": "resource_exhaustion", "probability": 0.87},
+            "auto_safe": {"noul": 0.86},
+            "severity": {"score": "Medium", "probability": 0.8},
+        })
+        backend._agent = cpu_agent
+        res = backend.predict("reason=HighLatency details=cpu_throttled traffic_spike", OPS_QUESTIONS)
+        self.assertEqual(res["answers"]["recommended_action"]["choice"], "scale_replicas")
+
+        # 3. Ops: resource_exhaustion with OOMKilled -> restart_pod
+        oom_agent = _FakeAgent({
+            "root_cause": {"choice": "resource_exhaustion", "probability": 0.93},
+            "auto_safe": {"noul": 0.9},
+            "severity": {"score": "High", "probability": 0.88},
+        })
+        backend._agent = oom_agent
+        res = backend.predict("reason=OOMKilled exit_code=137", OPS_QUESTIONS)
+        self.assertEqual(res["answers"]["recommended_action"]["choice"], "restart_pod")
+
+        # 4. Security: secret_theft -> network_quarantine, container_escape -> cordon_node
+        sec_agent = _FakeAgent({
+            "threat_class": {"choice": "secret_theft", "probability": 0.9},
+            "is_true_positive": {"noul": 0.92},
+            "severity": {"score": "High", "probability": 0.89},
+        })
+        backend._agent = sec_agent
+        res = backend.predict("rule=Read sensitive file proc=cat /etc/shadow", SECURITY_QUESTIONS)
+        self.assertNotIn("containment_action", sec_agent.seen_questions)
+        self.assertEqual(res["answers"]["containment_action"]["choice"], "network_quarantine")
+        self.assertAlmostEqual(res["answers"]["containment_action"]["probability"], 0.9)
+
+        esc_agent = _FakeAgent({
+            "threat_class": {"choice": "container_escape", "probability": 0.95},
+            "is_true_positive": {"noul": 0.96},
+            "severity": {"score": "Critical", "probability": 0.94},
+        })
+        backend._agent = esc_agent
+        res = backend.predict("rule=PrivilegedPodDetected privileged=true", SECURITY_QUESTIONS)
+        self.assertEqual(res["answers"]["containment_action"]["choice"], "cordon_node")
+
+    def test_normalize_answers_maps_numeric_score_and_prefers_answer_confidence(self) -> None:
+        raw_probs = {
+            "threat_class": {
+                "choice": "secret_theft",
+                "confidence": 0.23,
+                "probabilities": {"secret_theft": 0.89, "recon": 0.05},
+            },
+            "is_true_positive": {
+                "confidence": 0.90,
+                "probabilities": {"false": 0.10, "true": 0.90},
+            },
+            "severity": {"score": 1.2872, "confidence": 0.35},
+        }
+        norm = _normalize_answers(raw_probs, {k: v for k, v in OPS_QUESTIONS.items() if k == "severity"} | {
+            "threat_class": SECURITY_QUESTIONS["threat_class"],
+            "is_true_positive": SECURITY_QUESTIONS["is_true_positive"],
+        })
+        self.assertAlmostEqual(norm["threat_class"]["probability"], 0.89)
+        self.assertAlmostEqual(norm["is_true_positive"]["noul"], 0.90)
+        self.assertEqual(norm["severity"]["score"], "Medium")
+
+        raw_ac = {
+            "root_cause": {
+                "choice": "bad_rollout",
+                "confidence": 0.31,
+                "answer_confidence": 0.91,
+                "probabilities": {"bad_rollout": 0.88},
+            },
+            "auto_safe": {"p_true": 0.93},
+            "severity": {"score": 2.22, "confidence": 0.4},
+        }
+        norm2 = _normalize_answers(raw_ac, {
+            "root_cause": OPS_QUESTIONS["root_cause"],
+            "auto_safe": OPS_QUESTIONS["auto_safe"],
+            "severity": OPS_QUESTIONS["severity"],
+        })
+        self.assertAlmostEqual(norm2["root_cause"]["probability"], 0.91)
+        self.assertAlmostEqual(norm2["auto_safe"]["noul"], 0.93)
+        self.assertEqual(norm2["severity"]["score"], "High")
+
+        # Also check Low (0.44) and Critical (2.8) score rounding
+        norm_low = _normalize_answers({"severity": {"score": 0.44}}, {"severity": OPS_QUESTIONS["severity"]})
+        self.assertEqual(norm_low["severity"]["score"], "Low")
+        norm_crit = _normalize_answers({"severity": {"score": 2.8}}, {"severity": OPS_QUESTIONS["severity"]})
+        self.assertEqual(norm_crit["severity"]["score"], "Critical")
 
 
 if __name__ == "__main__":

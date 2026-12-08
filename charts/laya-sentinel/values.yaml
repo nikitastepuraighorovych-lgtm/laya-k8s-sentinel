@@ -62,7 +62,9 @@ readinessProbe:
 startupProbe: {}
 
 # Additional volumes on the output Deployment definition.
-volumes: []
+volumes:
+  - name: laya-tmp
+    emptyDir: {}
   # - name: foo
   #   secret:
   #     secretName: mysecret
@@ -167,28 +169,43 @@ sidecarContainers:
       - name: LAYA_PORT
         value: "8090"
       - name: LAYA_BACKEND
-        value: "onnx"
+        value: "laya"
+      - name: LAYA_MODEL_ID
+        value: "convaiinnovations/laya"
+      - name: HF_HOME
+        value: "/models/hf-cache"
+      - name: TMPDIR
+        value: "/tmp"
       - name: LAYA_CPU_THREADS
         value: "2"
     livenessProbe:
-      httpGet:
-        path: /healthz
-        port: laya
-      initialDelaySeconds: 10
+      exec:
+        command:
+          - python3
+          - -c
+          - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=3)"
+      initialDelaySeconds: 20
       periodSeconds: 15
+      timeoutSeconds: 5
     readinessProbe:
-      httpGet:
-        path: /readyz
-        port: laya
-      initialDelaySeconds: 5
+      exec:
+        command:
+          - python3
+          - -c
+          - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/readyz', timeout=3)"
+      initialDelaySeconds: 10
       periodSeconds: 10
+      timeoutSeconds: 5
+    volumeMounts:
+      - name: laya-tmp
+        mountPath: /tmp
     resources:
       requests:
         cpu: 250m
-        memory: 900Mi
+        memory: 1024Mi
       limits:
-        cpu: 1500m
-        memory: 1536Mi
+        cpu: 2000m
+        memory: 2560Mi
   # - name: log-shipper
   #   image:
   #     repository: busybox
@@ -722,6 +739,8 @@ falco:
   enabled: true
   driver:
     kind: modern_ebpf
+    modernEbpf:
+      bufSizePreset: 2
   tty: true
   falco:
     json_output: true
@@ -731,11 +750,11 @@ falco:
       url: "http://laya-sentinel.autopilot-system.svc.cluster.local:8080/webhook/falco"
   resources:
     requests:
-      cpu: 50m
-      memory: 96Mi
-    limits:
-      cpu: 250m
+      cpu: 100m
       memory: 192Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
 
 node-problem-detector:
   enabled: true

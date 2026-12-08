@@ -41,6 +41,30 @@ class TestCorrelator(unittest.TestCase):
         # Old hits expire after window
         self.assertEqual(corr.record_security_hit("web", "api", "img:v1", now=120.0), 1)
 
+    def test_rollout_age_digest_separates_recent_from_stable(self) -> None:
+        recent_sig = Signal(
+            track="ops",
+            namespace="payments",
+            workload="checkout",
+            pod="checkout-1",
+            reason="CrashLoopBackOff",
+            recent_rollout_age_sec=120,
+        )
+        recent_digest = Correlator.build_sanitized_digest(recent_sig)
+        self.assertIn("recent_rollout=true rollout_age_sec=120", recent_digest)
+
+        stable_sig = Signal(
+            track="ops",
+            namespace="search",
+            workload="indexer",
+            pod="indexer-0",
+            reason="OOMKilled",
+            recent_rollout_age_sec=86400,
+        )
+        stable_digest = Correlator.build_sanitized_digest(stable_sig)
+        self.assertNotIn("stable_deployment", stable_digest)
+        self.assertNotIn("rollout", stable_digest)
+
 
 if __name__ == "__main__":
     unittest.main()

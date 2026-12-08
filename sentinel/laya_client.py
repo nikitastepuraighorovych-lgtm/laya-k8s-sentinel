@@ -66,7 +66,7 @@ class LayaClient:
             recommended_action=ans["recommended_action"]["choice"],
             action_prob=float(ans["recommended_action"]["probability"]),
             auto_safe_prob=float(ans["auto_safe"]["noul"]),
-            severity=ans["severity"]["score"],
+            severity=str(ans["severity"]["score"]),
             raw=raw,
         )
 
@@ -79,7 +79,7 @@ class LayaClient:
             containment_action=ans["containment_action"]["choice"],
             action_prob=float(ans["containment_action"]["probability"]),
             is_true_positive_prob=float(ans["is_true_positive"]["noul"]),
-            severity=ans["severity"]["score"],
+            severity=str(ans["severity"]["score"]),
             raw=raw,
         )
 

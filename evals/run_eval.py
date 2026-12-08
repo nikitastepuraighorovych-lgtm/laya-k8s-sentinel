@@ -30,6 +30,7 @@ def run_classification_evals(backend: DecisionBackend) -> tuple[int, int]:
 
     print("=== 1. LAYA Classification Evals ===")
     passed = 0
+    class_passed = 0
     for case in cases:
         sig = Signal(**case["signal"])
         digest = Correlator.build_sanitized_digest(sig)
@@ -37,21 +38,30 @@ def run_classification_evals(backend: DecisionBackend) -> tuple[int, int]:
             dec = client.decide_ops(digest)
             got_class = dec.root_cause
             got_action = dec.recommended_action
+            class_prob = dec.root_cause_prob
+            safety_prob = dec.auto_safe_prob
+            sev = dec.severity
         else:
             dec = client.decide_security(digest)
             got_class = dec.threat_class
             got_action = dec.containment_action
+            class_prob = dec.threat_prob
+            safety_prob = dec.is_true_positive_prob
+            sev = dec.severity
 
-        ok = got_class == case["expected_class"] and got_action == case["expected_action"]
+        class_ok = got_class == case["expected_class"]
+        if class_ok:
+            class_passed += 1
+        ok = class_ok and got_action == case["expected_action"]
         status = "PASS" if ok else "FAIL"
         print(
-            f"[{status}] {case['id']}: class={got_class} (exp={case['expected_class']}), "
-            f"action={got_action} (exp={case['expected_action']})"
+            f"[{status}] {case['id']}: class={got_class} (exp={case['expected_class']}, p={class_prob:.2f}), "
+            f"action={got_action} (exp={case['expected_action']}), gate_p={safety_prob:.2f}, sev={sev}"
         )
         if ok:
             passed += 1
 
-    print(f"Classification summary: {passed}/{len(cases)} passed (backend={backend.name})\n")
+    print(f"Classification summary: {passed}/{len(cases)} full, {class_passed}/{len(cases)} class (backend={backend.name})\n")
     return passed, len(cases)
 
 
@@ -195,9 +205,15 @@ def main() -> int:
         default=None,
         help="Run only one eval suite instead of both.",
     )
+    parser.add_argument(
+        "--backend",
+        choices=("heuristic", "laya", "onnx"),
+        default=None,
+        help="Override LAYA_BACKEND (default: env LAYA_BACKEND or heuristic).",
+    )
     args = parser.parse_args()
 
-    backend = create_backend()
+    backend = create_backend(args.backend)
     total_passed = 0
     total_cases = 0
 

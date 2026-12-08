@@ -15,6 +15,8 @@ import os
 import time
 from typing import Any, Dict, List, Optional
 
+from laya_engine.schemas import resolve_ops_action, resolve_security_action
+
 
 class DecisionBackend(abc.ABC):
     """Interface shared across LAYA PyTorch, INT8 ONNX, and heuristic backends."""
@@ -31,28 +33,45 @@ class LayaBackend(DecisionBackend):
 
     name = "laya"
 
-    def __init__(self, model_id: str = "convaiinnovations/laya") -> None:
+    def __init__(self, model_id: str = "convaiinnovations/laya", cpu_threads: int = 2) -> None:
         try:
             import laya  # type: ignore
         except ImportError as exc:
             raise RuntimeError(
-                "The 'laya' package is not installed. Install laya_engine/requirements.txt "
+                "The 'laya' package is not installed. Install laya_engine/requirements-laya.txt "
                 "with laya enabled, or set LAYA_BACKEND=onnx|heuristic."
             ) from exc
+
+        try:
+            import torch  # type: ignore
+
+            torch.set_num_threads(max(1, cpu_threads))
+        except ImportError:
+            pass
+
         self.model_id = model_id
-        # Loads the ModernBERT-large encoder + RLCD-calibrated decision head.
-        self._agent = laya.Agent(model_id)
+        # Prefer explicit Agent(model_id); fall back to Router() if a laya release only exposes Router.
+        if hasattr(laya, "Agent"):
+            self._agent = laya.Agent(model_id)
+        elif hasattr(laya, "Router"):
+            self._agent = laya.Router()
+        else:
+            raise RuntimeError("Installed 'laya' package exposes neither Agent nor Router")
 
     def predict(self, state: str, questions: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
         t0 = time.perf_counter()
-        raw = self._agent.predict(state, questions)
+        model_questions = _model_questions_without_playbook_actions(questions)
+        raw = self._agent.predict(state, model_questions)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        raw_answers = raw.get("answers", raw) if isinstance(raw, dict) else {}
+        normalized = _normalize_answers(raw_answers, model_questions)
+        answers = _derive_playbook_actions(state, normalized, questions)
         # Normalize official output into the uniform response shape expected by Sentinel.
         return {
             "backend": self.name,
             "model": self.model_id,
             "latency_ms": elapsed_ms,
-            "answers": _normalize_answers(raw.get("answers", {}), questions),
+            "answers": answers,
         }
 
 
@@ -94,13 +113,14 @@ class OnnxBackend(DecisionBackend):
 
     def predict(self, state: str, questions: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
         t0 = time.perf_counter()
+        model_questions = _model_questions_without_playbook_actions(questions)
         answers: Dict[str, Dict[str, Any]] = {}
         mask_token = self._tokenizer.mask_token or "[MASK]"
         mask_id = self._tokenizer.mask_token_id
 
-        for qname, spec in questions.items():
+        for qname, spec in model_questions.items():
             qtype = spec["type"]
-            criteria: List[str] = spec.get("criteria", ["no", "yes"])
+            criteria = _criteria_keys(spec.get("criteria", ["no", "yes"]))
             # LAYA scores candidate options dynamically by placing one [MASK] token
             # in front of each option, then reading the hidden states at those [MASK] slots.
             prompt_parts = [f"Question: {spec['instructions']}"]
@@ -154,6 +174,7 @@ class OnnxBackend(DecisionBackend):
                     "probabilities": {"yes": yes_prob, "no": round(1.0 - yes_prob, 4)},
                 }
 
+        answers = _derive_playbook_actions(state, answers, questions)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
             "backend": self.name,
@@ -240,10 +261,12 @@ class HeuristicBackend(DecisionBackend):
             severity, sev_conf = "Low", 0.86
 
         return {
-            "root_cause": _choice_answer(root_cause, rc_conf, questions["root_cause"]["criteria"]),
-            "recommended_action": _choice_answer(action, act_conf, questions["recommended_action"]["criteria"]),
+            "root_cause": _choice_answer(root_cause, rc_conf, _criteria_keys(questions["root_cause"]["criteria"])),
+            "recommended_action": _choice_answer(
+                action, act_conf, _criteria_keys(questions["recommended_action"]["criteria"])
+            ),
             "auto_safe": _noul_answer(auto_safe),
-            "severity": _score_answer(severity, sev_conf, questions["severity"]["criteria"]),
+            "severity": _score_answer(severity, sev_conf, _criteria_keys(questions["severity"]["criteria"])),
         }
 
     def _decide_security(self, lower: str, questions: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -293,10 +316,12 @@ class HeuristicBackend(DecisionBackend):
             severity, sev_conf = "Low", 0.90
 
         return {
-            "threat_class": _choice_answer(threat, threat_conf, questions["threat_class"]["criteria"]),
-            "containment_action": _choice_answer(action, act_conf, questions["containment_action"]["criteria"]),
+            "threat_class": _choice_answer(threat, threat_conf, _criteria_keys(questions["threat_class"]["criteria"])),
+            "containment_action": _choice_answer(
+                action, act_conf, _criteria_keys(questions["containment_action"]["criteria"])
+            ),
             "is_true_positive": _noul_answer(tp_prob),
-            "severity": _score_answer(severity, sev_conf, questions["severity"]["criteria"]),
+            "severity": _score_answer(severity, sev_conf, _criteria_keys(questions["severity"]["criteria"])),
         }
 
 
@@ -357,23 +382,104 @@ def _noul_answer(prob: float) -> Dict[str, Any]:
     }
 
 
+def _criteria_keys(criteria: Any) -> List[str]:
+    if isinstance(criteria, dict):
+        return [str(k) for k in criteria.keys()]
+    if isinstance(criteria, (list, tuple)):
+        return [str(k) for k in criteria]
+    return ["no", "yes"]
+
+
+def _model_questions_without_playbook_actions(
+    questions: Dict[str, Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    if "root_cause" in questions and "recommended_action" in questions:
+        return {k: v for k, v in questions.items() if k != "recommended_action"}
+    if "threat_class" in questions and "containment_action" in questions:
+        return {k: v for k, v in questions.items() if k != "containment_action"}
+    return questions
+
+
+def _derive_playbook_actions(
+    state: str,
+    normalized: Dict[str, Any],
+    questions: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    if "recommended_action" in questions and "root_cause" in normalized:
+        rc = normalized["root_cause"]["choice"]
+        rc_prob = float(normalized["root_cause"]["probability"])
+        action = resolve_ops_action(rc, state)
+        normalized["recommended_action"] = _choice_answer(
+            action, rc_prob, _criteria_keys(questions["recommended_action"]["criteria"])
+        )
+    if "containment_action" in questions and "threat_class" in normalized:
+        tc = normalized["threat_class"]["choice"]
+        tc_prob = float(normalized["threat_class"]["probability"])
+        action = resolve_security_action(tc)
+        normalized["containment_action"] = _choice_answer(
+            action, tc_prob, _criteria_keys(questions["containment_action"]["criteria"])
+        )
+    return normalized
+
+
+def _extract_choice_prob(ans: Dict[str, Any], chosen: str, probs: Dict[str, Any]) -> float:
+    if "probability" in ans and ans["probability"] is not None:
+        return float(ans["probability"])
+    if "answer_confidence" in ans and ans["answer_confidence"] is not None:
+        return float(ans["answer_confidence"])
+    if isinstance(probs, dict) and chosen in probs and probs[chosen] is not None:
+        return float(probs[chosen])
+    if "confidence" in ans and ans["confidence"] is not None:
+        return float(ans["confidence"])
+    return 0.5
+
+
 def _normalize_answers(raw_answers: Dict[str, Any], questions: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
     normalized: Dict[str, Any] = {}
     for qname, spec in questions.items():
         ans = raw_answers.get(qname, {})
         qtype = spec["type"]
+        keys = _criteria_keys(spec.get("criteria", ["no", "yes"]))
         if qtype == "choice":
-            choice = ans.get("choice", spec["criteria"][-1])
-            probs = ans.get("probabilities", {})
-            prob = float(ans.get("probability", probs.get(choice, 0.5)))
+            if isinstance(ans, str):
+                ans = {"choice": ans}
+            choice = ans.get("choice", keys[-1])
+            probs = ans.get("probabilities", ans.get("probs", {})) or {}
+            prob = _extract_choice_prob(ans, choice, probs)
             normalized[qname] = {"choice": choice, "probability": round(prob, 4), "probabilities": probs}
         elif qtype == "score":
-            score = ans.get("score", spec["criteria"][0])
-            probs = ans.get("probabilities", {})
-            prob = float(ans.get("probability", probs.get(score, 0.5)))
-            normalized[qname] = {"score": score, "probability": round(prob, 4), "probabilities": probs}
+            if isinstance(ans, str):
+                ans = {"score": ans}
+            raw_score = ans.get("score", keys[0])
+            if isinstance(raw_score, (int, float)) and keys:
+                score_label = keys[max(0, min(len(keys) - 1, int(round(float(raw_score)))))]
+            else:
+                score_label = str(raw_score)
+            probs = ans.get("probabilities", ans.get("probs", {})) or {}
+            prob = _extract_choice_prob(ans, score_label, probs)
+            normalized[qname] = {"score": score_label, "probability": round(prob, 4), "probabilities": probs}
         else:
-            p = float(ans.get("noul", ans.get("probability", 0.5)))
+            if isinstance(ans, (int, float)):
+                p = float(ans)
+            elif isinstance(ans, dict):
+                noul_val = ans.get("noul", ans.get("p_true"))
+                if isinstance(noul_val, dict):
+                    p = float(noul_val.get("probability", noul_val.get("true", noul_val.get("yes", 0.5))))
+                elif noul_val is not None:
+                    p = float(noul_val)
+                else:
+                    probs = ans.get("probabilities", ans.get("probs", {})) or {}
+                    if "true" in probs and probs["true"] is not None:
+                        p = float(probs["true"])
+                    elif "yes" in probs and probs["yes"] is not None:
+                        p = float(probs["yes"])
+                    elif "probability" in ans and ans["probability"] is not None:
+                        p = float(ans["probability"])
+                    else:
+                        p = float(ans.get("confidence", 0.5))
+            else:
+                p = 0.5
+            p = max(0.0, min(1.0, p))
             normalized[qname] = {
                 "noul": round(p, 4),
                 "probability": round(p, 4),
@@ -386,7 +492,10 @@ def create_backend(name: Optional[str] = None) -> DecisionBackend:
     """Instantiate the configured LAYA backend (`onnx`, `laya`, or `heuristic`)."""
     backend_name = (name or os.getenv("LAYA_BACKEND", "heuristic")).strip().lower()
     if backend_name == "laya":
-        return LayaBackend(model_id=os.getenv("LAYA_MODEL_ID", "convaiinnovations/laya"))
+        return LayaBackend(
+            model_id=os.getenv("LAYA_MODEL_ID", "convaiinnovations/laya"),
+            cpu_threads=int(os.getenv("LAYA_CPU_THREADS", "2")),
+        )
     if backend_name == "onnx":
         return OnnxBackend(
             model_path=os.getenv("LAYA_MODEL_PATH", "/models/laya-int8.onnx"),

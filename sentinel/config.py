@@ -32,7 +32,7 @@ class SentinelConfig:
     listen_port: int = 8080
     laya_mode: str = "http"                       # "http" (sidecar) | "inprocess" (single process)
     laya_url: str = "http://127.0.0.1:8090"
-    laya_timeout_sec: float = 5.0
+    laya_timeout_sec: float = 15.0
     defense_enabled: bool = True                  # Security track (Falco + privileged pods)
     operations_enabled: bool = True               # Ops track (CrashLoop / OOM / node health)
     network_policy_cni: bool = True               # False -> Sec-1 falls back to snapshot_and_kill
@@ -92,7 +92,7 @@ def load_config(policy_path: str = "/etc/sentinel/policy.json") -> SentinelConfi
         listen_port=int(os.getenv("SENTINEL_LISTEN_PORT", str(data.get("listenPort", 8080)))),
         laya_mode=os.getenv("SENTINEL_LAYA_MODE", data.get("layaMode", "http")).strip().lower(),
         laya_url=os.getenv("SENTINEL_LAYA_URL", data.get("layaUrl", "http://127.0.0.1:8090")).rstrip("/"),
-        laya_timeout_sec=float(os.getenv("SENTINEL_LAYA_TIMEOUT_SEC", str(data.get("layaTimeoutSec", 5.0)))),
+        laya_timeout_sec=float(os.getenv("SENTINEL_LAYA_TIMEOUT_SEC", str(data.get("layaTimeoutSec", 15.0)))),
         defense_enabled=_parse_bool(
             os.getenv("SENTINEL_DEFENSE_ENABLED"),
             _parse_bool(defense.get("enabled", True), True),

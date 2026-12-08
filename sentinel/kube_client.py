@@ -39,6 +39,7 @@ class PodInfo:
     image: str = ""
     labels: Dict[str, str] = field(default_factory=dict)
     annotations: Dict[str, str] = field(default_factory=dict)
+    container_ids: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -131,6 +132,17 @@ class KubeClient(abc.ABC):
 
     @abc.abstractmethod
     def list_pod_metrics(self, namespace: str = "") -> List[PodMetric]: ...
+
+    def find_pod_by_container_id(self, container_id: str) -> Optional[PodInfo]:
+        """Resolve a short or full container ID from Falco to its Kubernetes Pod."""
+        needle = container_id.strip().split("://", 1)[-1].lower()
+        if len(needle) < 6 or needle == "host":
+            return None
+        for pod in self.list_pods():
+            for cid in pod.container_ids:
+                if cid.startswith(needle) or needle.startswith(cid):
+                    return pod
+        return None
 
 
 class InClusterKubeClient(KubeClient):
@@ -574,6 +586,13 @@ def _pod_from_k8s(obj: Dict[str, Any]) -> PodInfo:
         elif oom:
             reason = reason or "OOMKilled"
 
+    container_ids: List[str] = []
+    for status_key in ("containerStatuses", "initContainerStatuses", "ephemeralContainerStatuses"):
+        for cs in status.get(status_key) or []:
+            raw_cid = str(cs.get("containerID") or "").strip()
+            if raw_cid:
+                container_ids.append(raw_cid.split("://", 1)[-1].lower())
+
     return PodInfo(
         name=meta.get("name", ""),
         namespace=meta.get("namespace", "default"),
@@ -589,6 +608,7 @@ def _pod_from_k8s(obj: Dict[str, Any]) -> PodInfo:
         image=image,
         labels=dict(meta.get("labels") or {}),
         annotations=dict(meta.get("annotations") or {}),
+        container_ids=container_ids,
     )
 
 

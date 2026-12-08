@@ -10,9 +10,10 @@ Endpoints:
 from __future__ import annotations
 
 import json
+import os
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from sentinel.correlator import Correlator, Signal
 from sentinel.executors import ExecutionResult, OpsExecutor, SecurityExecutor
@@ -93,6 +94,9 @@ class SentinelRequestHandler(BaseHTTPRequestHandler):
 
         if self.path == "/webhook/falco":
             res = self._handle_falco(data)
+            if res is None:
+                self._send_json(HTTPStatus.OK, {"ignored": True, "reason": "filtered or debounced"})
+                return
             self._send_json(HTTPStatus.OK, _result_to_dict(res))
             return
 
@@ -114,23 +118,55 @@ class SentinelRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "malformed JSON"})
             return None
 
-    def _handle_falco(self, payload: Dict[str, Any]) -> ExecutionResult:
+    def _handle_falco(self, payload: Dict[str, Any]) -> Optional[ExecutionResult]:
         fields = payload.get("output_fields") or {}
-        ns = str(fields.get("k8s.ns.name") or payload.get("namespace") or "default")
-        pod_name = str(fields.get("k8s.pod.name") or payload.get("pod") or "unknown-pod")
-        node_name = str(fields.get("k8s.node.name") or payload.get("hostname") or "")
-        image = str(fields.get("container.image.repository") or "")
-        cmdline = str(fields.get("proc.cmdline") or "")
+        ns = _clean_falco_val(fields.get("k8s.ns.name")) or _clean_falco_val(payload.get("namespace")) or "default"
+        pod_name = _clean_falco_val(fields.get("k8s.pod.name")) or _clean_falco_val(payload.get("pod"))
+        container_id = _clean_falco_val(fields.get("container.id"))
 
-        # Enrich the Falco alert with K8s owner/labels/annotations so PolicyGate can
-        # evaluate Tier-0 shields, GitOps annotations, and per-workload mode overrides.
-        pod_obj = self.server.kube.get_pod(ns, pod_name) if pod_name != "unknown-pod" else None
+        # Enrich the Falco alert with K8s owner/labels/annotations, falling back to
+        # containerID -> Pod resolution when Falco's runtime enrichment returns null.
+        pod_obj = None
+        if pod_name:
+            pod_obj = self.server.kube.get_pod(ns, pod_name)
+        elif container_id and container_id.lower() != "host":
+            pod_obj = self.server.kube.find_pod_by_container_id(container_id)
+            if pod_obj:
+                ns = pod_obj.namespace
+                pod_name = pod_obj.name
+
+        if not pod_name:
+            return None
+
+        node_name = _clean_falco_val(fields.get("k8s.node.name")) or _clean_falco_val(payload.get("hostname"))
+        image = _clean_falco_val(fields.get("container.image.repository"))
+        if not image and pod_obj and pod_obj.image:
+            image = pod_obj.image
+        arg_parts = [
+            part
+            for part in (
+                _clean_falco_val(fields.get("proc.cmdline")),
+                _clean_falco_val(fields.get("proc.args")),
+                _clean_falco_val(fields.get("fd.name")),
+            )
+            if part
+        ]
+        cmdline = " ".join(arg_parts)
+
         workload = pod_obj.owner_name if pod_obj and pod_obj.owner_name else pod_name
         workload_kind = pod_obj.owner_kind if pod_obj else "Deployment"
         labels = dict(pod_obj.labels) if pod_obj else {}
         annotations = dict(pod_obj.annotations) if pod_obj else {}
         if pod_obj and pod_obj.node_name and not node_name:
             node_name = pod_obj.node_name
+        rule = str(payload.get("rule") or "")
+
+        # Break self-feedback loops: ignore Sentinel's own pod and expected control-plane K8s API calls.
+        self_pod = os.getenv("HOSTNAME", "").strip()
+        if (self_pod and pod_name == self_pod) or labels.get("app.kubernetes.io/name") == "laya-sentinel":
+            return None
+        if rule == "Contact K8S API Server From Container" and ns in ("autopilot-system", "kube-system"):
+            return None
 
         sig = Signal(
             track="security",
@@ -139,7 +175,7 @@ class SentinelRequestHandler(BaseHTTPRequestHandler):
             workload_kind=workload_kind,
             pod=pod_name,
             node=node_name,
-            rule=str(payload.get("rule") or ""),
+            rule=rule,
             priority=str(payload.get("priority") or ""),
             details=str(payload.get("output") or ""),
             raw_args=cmdline,
@@ -147,7 +183,16 @@ class SentinelRequestHandler(BaseHTTPRequestHandler):
             labels=labels,
             annotations=annotations,
         )
-        return self.server.security_executor.handle(sig)
+        if not self.server.correlator.should_process(sig):
+            return None
+        res = self.server.security_executor.handle(sig)
+        if not self.server.quiet_logs:
+            print(
+                f"[sentinel] falco rule={sig.rule!r} ns={ns} pod={pod_name} -> "
+                f"proposed={res.proposed_action} executed={res.executed_action}",
+                flush=True,
+            )
+        return res
 
     def _handle_alertmanager(self, payload: Dict[str, Any]) -> List[ExecutionResult]:
         results: List[ExecutionResult] = []
@@ -175,6 +220,16 @@ class SentinelRequestHandler(BaseHTTPRequestHandler):
             )
             results.append(self.server.ops_executor.handle(sig))
         return results
+
+
+def _clean_falco_val(value: Any) -> str:
+    """Normalize Falco output fields, treating None and '<NA>' placeholders as empty."""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if text == "<NA>":
+        return ""
+    return text
 
 
 def _result_to_dict(res: ExecutionResult) -> Dict[str, Any]:
