@@ -117,6 +117,40 @@ class TestWatcherAndPodParsing(unittest.TestCase):
         self.assertEqual(kube.incident_records[0]["spec"]["track"], "ops")
         self.assertEqual(kube.incident_records[0]["spec"]["executedAction"], "restart_pod")
 
+    def test_pending_unschedulable_pod_triggers_scheduling_failure_alert(self) -> None:
+        kube, _, watcher = self._setup()
+        pending_pod = _pod_from_k8s(
+            {
+                "metadata": {
+                    "name": "trainer-5f9c",
+                    "namespace": "ml",
+                    "ownerReferences": [{"kind": "ReplicaSet", "name": "trainer-abc"}],
+                },
+                "spec": {"containers": [{"name": "trainer", "image": "ml/trainer:1.0"}]},
+                "status": {
+                    "phase": "Pending",
+                    "conditions": [
+                        {
+                            "type": "PodScheduled",
+                            "status": "False",
+                            "reason": "Unschedulable",
+                            "message": "0/3 nodes are available: 3 Insufficient cpu.",
+                        }
+                    ],
+                },
+            }
+        )
+        self.assertEqual(pending_pod.reason, "Unschedulable")
+        self.assertIn("Insufficient cpu", pending_pod.message)
+        kube.add_pod(pending_pod)
+
+        watcher.reconcile_once()
+        self.assertEqual(len(kube.incident_records), 1)
+        spec = kube.incident_records[0]["spec"]
+        self.assertEqual(spec["track"], "ops")
+        self.assertEqual(spec["classification"], "scheduling_failure")
+        self.assertEqual(spec["executedAction"], "alert_only")
+
 
 if __name__ == "__main__":
     unittest.main()

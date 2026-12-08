@@ -242,6 +242,71 @@ class TestLayaEngineServer(unittest.TestCase):
         norm_crit = _normalize_answers({"severity": {"score": 2.8}}, {"severity": OPS_QUESTIONS["severity"]})
         self.assertEqual(norm_crit["severity"]["score"], "Critical")
 
+    def test_expanded_ops_and_security_classes_and_playbooks(self) -> None:
+        ops_cases = [
+            ("reason=FailedMount details=Multi-Attach error pvc-1", "storage_failure", "alert_only"),
+            ("reason=Unschedulable details=0/3 nodes available Insufficient cpu", "scheduling_failure", "alert_only"),
+            ("reason=Unhealthy restarts=3 details=Liveness probe failed repeated thread deadlock", "deadlock_liveness", "restart_pod"),
+            ("reason=Error logs=x509: certificate has expired", "tls_cert_error", "alert_only"),
+        ]
+        for digest, expected_class, expected_action in ops_cases:
+            code, payload = self._request("POST", "/v1/decide/ops", {"digest": digest})
+            self.assertEqual(code, 200)
+            ans = payload["answers"]
+            self.assertEqual(ans["root_cause"]["choice"], expected_class)
+            self.assertEqual(ans["recommended_action"]["choice"], expected_action)
+
+        sec_cases = [
+            ("rule=Drop and execute new binary proc=chmod +x /tmp/implant", "malware_persistence", "snapshot_and_kill"),
+            ("rule=Outbound data exfiltration proc=rclone copy /var/lib/pg remote:drop", "data_exfiltration", "network_quarantine"),
+            ("rule=Contact Cloud Metadata Service proc=curl http://169.254.169.254/latest/meta-data/", "lateral_movement", "network_quarantine"),
+            ("rule=Clear Log Activities proc=truncate -s 0 /var/log/audit/audit.log", "destructive_tampering", "quarantine_workload"),
+        ]
+        for digest, expected_class, expected_action in sec_cases:
+            code, payload = self._request("POST", "/v1/decide/security", {"digest": digest})
+            self.assertEqual(code, 200)
+            ans = payload["answers"]
+            self.assertEqual(ans["threat_class"]["choice"], expected_class)
+            self.assertEqual(ans["containment_action"]["choice"], expected_action)
+
+        # Also verify deterministic playbook mapping in LayaBackend for new classes
+        class _StaticAgent:
+            def __init__(self, answers: dict) -> None:
+                self._answers = answers
+
+            def predict(self, state: str, questions: dict) -> dict:
+                return {"answers": self._answers}
+
+        backend = object.__new__(LayaBackend)
+        backend.model_id = "fake/laya"
+        for ops_rc, ops_act in (
+            ("deadlock_liveness", "restart_pod"),
+            ("storage_failure", "alert_only"),
+            ("scheduling_failure", "alert_only"),
+            ("tls_cert_error", "alert_only"),
+        ):
+            backend._agent = _StaticAgent({
+                "root_cause": {"choice": ops_rc, "probability": 0.91},
+                "auto_safe": {"noul": 0.9},
+                "severity": {"score": "High", "probability": 0.88},
+            })
+            res = backend.predict("test", OPS_QUESTIONS)
+            self.assertEqual(res["answers"]["recommended_action"]["choice"], ops_act)
+
+        for sec_tc, sec_act in (
+            ("malware_persistence", "snapshot_and_kill"),
+            ("data_exfiltration", "network_quarantine"),
+            ("lateral_movement", "network_quarantine"),
+            ("destructive_tampering", "quarantine_workload"),
+        ):
+            backend._agent = _StaticAgent({
+                "threat_class": {"choice": sec_tc, "probability": 0.92},
+                "is_true_positive": {"noul": 0.93},
+                "severity": {"score": "Critical", "probability": 0.91},
+            })
+            res = backend.predict("test", SECURITY_QUESTIONS)
+            self.assertEqual(res["answers"]["containment_action"]["choice"], sec_act)
+
 
 if __name__ == "__main__":
     unittest.main()

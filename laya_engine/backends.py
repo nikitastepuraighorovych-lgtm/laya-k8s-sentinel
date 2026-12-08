@@ -244,7 +244,30 @@ class HeuristicBackend(DecisionBackend):
             action, act_conf = "scale_replicas", 0.89
             auto_safe = 0.90
             severity, sev_conf = "Medium", 0.85
-        elif any(k in lower for k in ("imagepullbackoff", "errimagepull", "createcontainerconfigerror", "secret not found", "missing env")):
+        elif any(k in lower for k in ("deadlock", "goroutine hung", "event loop blocked", "process hung", "deadlock_liveness")) or (
+            "liveness probe failed" in lower
+            and (("restarts=" in lower and _extract_int(lower, "restarts=") >= 2) or "repeated" in lower or "killed" in lower)
+        ):
+            root_cause, rc_conf = "deadlock_liveness", 0.90
+            action, act_conf = "restart_pod", 0.90
+            auto_safe = 0.90
+            severity, sev_conf = "High", 0.87
+        elif any(k in lower for k in ("failedmount", "failedattachvolume", "multi-attach", "enospc", "no space left on device", "read-only file system", "readonlyfilesystem", "storage_failure")):
+            root_cause, rc_conf = "storage_failure", 0.91
+            action, act_conf = "alert_only", 0.90
+            auto_safe = 0.30
+            severity, sev_conf = "High", 0.88
+        elif any(k in lower for k in ("failedscheduling", "unschedulable", "insufficient cpu", "insufficient memory", "untolerated taint", "node affinity", "scheduling_failure")):
+            root_cause, rc_conf = "scheduling_failure", 0.92
+            action, act_conf = "alert_only", 0.91
+            auto_safe = 0.25
+            severity, sev_conf = "High", 0.87
+        elif any(k in lower for k in ("x509:", "certificate has expired", "tls handshake", "cert-manager", "unknown authority", "tls_cert_error")):
+            root_cause, rc_conf = "tls_cert_error", 0.91
+            action, act_conf = "alert_only", 0.90
+            auto_safe = 0.25
+            severity, sev_conf = "High", 0.88
+        elif any(k in lower for k in ("imagepullbackoff", "errimagepull", "createcontainerconfigerror", "createcontainererror", "invalidimagename", "secret not found", "missing env")):
             root_cause, rc_conf = "config_error", 0.91
             action, act_conf = "alert_only", 0.90
             auto_safe = 0.30
@@ -294,7 +317,7 @@ class HeuristicBackend(DecisionBackend):
             action, act_conf = "snapshot_and_kill", 0.93
             tp_prob = 0.95
             severity, sev_conf = "High", 0.92
-        elif any(k in lower for k in ("/etc/shadow", "serviceaccount/token", "read sensitive file", "aws/credentials", "exfil")):
+        elif any(k in lower for k in ("/etc/shadow", "serviceaccount/token", "read sensitive file", "aws/credentials")):
             threat, threat_conf = "secret_theft", 0.93
             action, act_conf = "network_quarantine", 0.92
             tp_prob = 0.93
@@ -304,6 +327,26 @@ class HeuristicBackend(DecisionBackend):
             action, act_conf = "quarantine_workload", 0.94
             tp_prob = 0.94
             severity, sev_conf = "Critical", 0.92
+        elif any(k in lower for k in ("clear log", "truncate -s 0", "/var/log", "shred ", "rm -rf /", "ransomware", "remove bulk data", "mass file encrypt", "destructive_tampering")):
+            threat, threat_conf = "destructive_tampering", 0.95
+            action, act_conf = "quarantine_workload", 0.94
+            tp_prob = 0.96
+            severity, sev_conf = "Critical", 0.95
+        elif any(k in lower for k in ("169.254.169.254", "cloud metadata", "metadata service", "kubelet", ":10250", ":2379", "etcd", "lateral_movement", "ssh -o", "ssh root@", "internal pivot")):
+            threat, threat_conf = "lateral_movement", 0.93
+            action, act_conf = "network_quarantine", 0.92
+            tp_prob = 0.93
+            severity, sev_conf = "High", 0.91
+        elif any(k in lower for k in ("rclone ", "dnscat", "iodine", "data exfiltration", "data_exfiltration", "--upload-file", "--data-binary", "scp ", "rsync ", "exfiltrat")):
+            threat, threat_conf = "data_exfiltration", 0.93
+            action, act_conf = "network_quarantine", 0.92
+            tp_prob = 0.94
+            severity, sev_conf = "High", 0.92
+        elif any(k in lower for k in ("write below binary dir", "write below etc", "drop and execute", "authorized_keys", "crontab", "/etc/cron", "schedule cron", "systemd", "chmod +x /tmp", "curl | sh", "| sh", "| bash", "modify shell configuration", "malware_persistence")):
+            threat, threat_conf = "malware_persistence", 0.93
+            action, act_conf = "snapshot_and_kill", 0.92
+            tp_prob = 0.93
+            severity, sev_conf = "High", 0.90
         elif any(k in lower for k in ("nmap", "masscan", "kubectl auth can-i", "network scan", "recon")):
             threat, threat_conf = "recon", 0.87
             action, act_conf = "monitor", 0.86

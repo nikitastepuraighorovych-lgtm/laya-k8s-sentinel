@@ -35,6 +35,7 @@ class PodInfo:
     restart_count: int = 0
     oom_killed: bool = False
     reason: str = ""
+    message: str = ""
     privileged: bool = False
     image: str = ""
     labels: Dict[str, str] = field(default_factory=dict)
@@ -554,6 +555,7 @@ def _pod_from_k8s(obj: Dict[str, Any]) -> PodInfo:
     oom = False
     phase = status.get("phase", "Unknown")
     reason = status.get("reason", "") or ""
+    message = status.get("message", "") or ""
     privileged = False
     image = ""
     containers = spec.get("containers", [])
@@ -581,10 +583,20 @@ def _pod_from_k8s(obj: Dict[str, Any]) -> PodInfo:
             oom = True
         if waiting.get("reason"):
             reason = waiting["reason"]
+            if waiting.get("message") and not message:
+                message = str(waiting["message"])
         elif curr_term.get("reason") and phase != "Succeeded":
             reason = reason or curr_term["reason"]
         elif oom:
             reason = reason or "OOMKilled"
+
+    if phase == "Pending" and not reason:
+        for cond in status.get("conditions") or []:
+            if cond.get("type") == "PodScheduled" and cond.get("status") == "False" and cond.get("reason"):
+                reason = str(cond["reason"])
+                if cond.get("message") and not message:
+                    message = str(cond["message"])
+                break
 
     container_ids: List[str] = []
     for status_key in ("containerStatuses", "initContainerStatuses", "ephemeralContainerStatuses"):
@@ -604,6 +616,7 @@ def _pod_from_k8s(obj: Dict[str, Any]) -> PodInfo:
         restart_count=restarts,
         oom_killed=oom,
         reason=reason,
+        message=message,
         privileged=privileged,
         image=image,
         labels=dict(meta.get("labels") or {}),

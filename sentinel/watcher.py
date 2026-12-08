@@ -21,7 +21,11 @@ FAILING_REASONS = {
     "OOMKilled",
     "ImagePullBackOff",
     "ErrImagePull",
+    "InvalidImageName",
     "CreateContainerConfigError",
+    "CreateContainerError",
+    "RunContainerError",
+    "Unschedulable",
 }
 
 
@@ -119,7 +123,11 @@ class ClusterWatcher:
             or (pod.restart_count >= 3 and (not pod.ready or pod.phase != "Running"))
         )
         if is_actively_failing:
-            logs = self.kube.get_pod_logs(pod.namespace, pod.name, tail_lines=5)
+            logs = (
+                []
+                if pod.phase == "Pending"
+                else self.kube.get_pod_logs(pod.namespace, pod.name, tail_lines=5)
+            )
             rollout_age: Optional[int] = None
             if pod.owner_kind == "Deployment" and pod.owner_name:
                 dep = self.kube.get_deployment(pod.namespace, pod.owner_name)
@@ -134,6 +142,7 @@ class ClusterWatcher:
                 pod=pod.name,
                 node=pod.node_name,
                 reason=pod.reason or ("OOMKilled" if pod.oom_killed else "HighRestarts"),
+                details=pod.message,
                 restart_count=pod.restart_count,
                 oom_killed=pod.oom_killed,
                 recent_rollout_age_sec=rollout_age,

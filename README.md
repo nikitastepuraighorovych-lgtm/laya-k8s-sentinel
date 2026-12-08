@@ -74,8 +74,12 @@ Evaluated on `POST /v1/decide/security` (`SECURITY_QUESTIONS` -> `resolve_securi
 | `recon` | `monitor` | Log event, record `IncidentRecord`, and notify team |
 | `reverse_shell_c2` | `network_quarantine` | Apply deny-all `NetworkPolicy` keeping pod alive for forensics; fallback to `snapshot_and_kill` if `networkPolicyCNI=false` |
 | `secret_theft` | `network_quarantine` | Isolate pod network immediately via `NetworkPolicy` (fallback: `snapshot_and_kill`) |
+| `data_exfiltration` | `network_quarantine` | Cut outbound exfiltration (`curl` uploads, `rclone`, DNS tunneling) via `NetworkPolicy` |
+| `lateral_movement` | `network_quarantine` | Isolate pods probing kubelet `:10250`, etcd `:2379`, cloud IMDS (`169.254.169.254`), or SSH |
+| `malware_persistence` | `snapshot_and_kill` | Capture logs and terminate pods dropping binaries in `/tmp`, crontabs, systemd, or `authorized_keys` |
 | `cryptominer` | `snapshot_and_kill` | Capture pod logs/metadata then delete miner pod |
 | `priv_escalation` | `quarantine_workload` | Scale compromised Deployment/StatefulSet replicas to `0` |
+| `destructive_tampering` | `quarantine_workload` | Scale workload to `0` on ransomware encryption, bulk deletes, or `/var/log` wiping |
 | `container_escape` | `cordon_node` | Cordon the host node (`spec.unschedulable=true`) |
 
 > **Re-exploitation Escalation:** If a workload triggers `>= reexploitThreshold` (default `3`) security incidents within the escalation window, `PolicyGate` automatically escalates containment to `quarantine_workload` (scale to `0`).
@@ -90,7 +94,11 @@ Evaluated on `POST /v1/decide/ops` (`OPS_QUESTIONS` -> `resolve_ops_action`):
 | `resource_exhaustion` (OOM) | `restart_pod` | Delete pod cleanly when `OOMKilled` / exit code `137` / high memory is detected |
 | `resource_exhaustion` (CPU/traffic) | `scale_replicas` | Scale Deployment replicas up (capped at `maxReplicasCap`, default `20`) |
 | `bad_rollout` | `rollback_revision` | Trigger rollout undo when crashes correlate with a recent revision (`<= 600s`) |
+| `deadlock_liveness` | `restart_pod` | Restart hung containers failing repeated liveness probes or hitting thread deadlocks |
 | `node_unhealthy` | `cordon_node` | Cordon node suffering disk/PID pressure or NPD kernel deadlock |
+| `storage_failure` | `alert_only` | Escalate PVC mount/attach failures, read-only filesystems, or `ENOSPC` volume exhaustion |
+| `scheduling_failure` | `alert_only` | Escalate `Unschedulable` pods (`Insufficient cpu/memory`, taints, affinity mismatches) |
+| `tls_cert_error` | `alert_only` | Escalate expired `x509` certificates, TLS handshake errors, or `cert-manager` failures |
 | `config_error` | `alert_only` | Do not restart loop (`ImagePullBackOff`, missing secret); alert humans |
 | `dependency_outage` | `alert_only` | Do not thrash healthy pods when an upstream DB/DNS is down; alert humans |
 | `unknown` | `alert_only` | Escalate unexplained crashes to operators |
@@ -301,8 +309,8 @@ All defaults live in [`charts/laya-sentinel/values.yaml`](charts/laya-sentinel/v
 | Command | Description |
 |---|---|
 | `make test` | Run all Python unit & end-to-end tests (`tests/`) |
-| `make eval` | Run the 32-case classification + 10-case `PolicyGate` eval suite with `heuristic` backend |
-| `make eval-laya` | Build `laya-sentinel-engine:laya-eval` and run the 32-case benchmark against real `convaiinnovations/laya` |
+| `make eval` | Run the 48-case classification + 10-case `PolicyGate` eval suite with `heuristic` backend |
+| `make eval-laya` | Build `laya-sentinel-engine:laya-eval` and run the 48-case benchmark against real `convaiinnovations/laya` |
 | `make run-local` | Start controller locally with `inprocess` + `heuristic` backend (`SENTINEL_IN_CLUSTER=false`) |
 | `make helm-deps` | Run `helm dependency update charts/laya-sentinel` |
 | `make helm-lint` | Lint the Helm chart |
@@ -337,7 +345,7 @@ laya-k8s-sentinel/
 │   ├── crds/                      # IncidentRecord & AutopilotPolicy CRDs
 │   └── templates/                 # Deployment (2 containers), RBAC, NetworkPolicy, ServiceMonitor
 ├── evals/
-│   ├── incidents.json             # 32 labeled ops & security incidents
+│   ├── incidents.json             # 48 labeled ops & security incidents
 │   ├── policy_scenarios.json      # 10 PolicyGate & executor guardrail scenarios
 │   └── run_eval.py                # Benchmark runner (--backend heuristic|laya|onnx)
 ├── laya_engine/
