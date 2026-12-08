@@ -49,6 +49,10 @@ jobs:
 
       - name: Build Helm dependencies and lint chart
         run: |
+          helm repo add falcosecurity https://falcosecurity.github.io/charts
+          helm repo add deliveryhero https://charts.deliveryhero.io/
+          helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
+          helm repo update
           helm dependency build charts/laya-sentinel
           helm lint charts/laya-sentinel
           helm template sentinel charts/laya-sentinel > /dev/null
