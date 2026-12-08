@@ -2,7 +2,6 @@ PYTHON ?= /opt/homebrew/bin/python3.11
 CHART_DIR := charts/laya-sentinel
 
 .PHONY: test eval run-local helm-deps helm-lint helm-template docker-build smoke-cluster
-
 test:
 	$(PYTHON) -m unittest discover -s tests -v
 
