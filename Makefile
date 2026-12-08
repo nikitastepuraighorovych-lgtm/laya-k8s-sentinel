@@ -1,7 +1,7 @@
 PYTHON ?= /opt/homebrew/bin/python3.11
 CHART_DIR := charts/laya-sentinel
 
-.PHONY: test eval eval-laya run-local helm-deps helm-lint helm-template docker-build smoke-cluster test-falco-live test-laya-sidecar
+.PHONY: test eval eval-laya run-local helm-deps helm-lint helm-template docker-build smoke-cluster test-falco-live test-laya-sidecar test-webhook
 
 test:
 	$(PYTHON) -m unittest discover -s tests -v
@@ -38,3 +38,6 @@ test-falco-live:
 
 test-laya-sidecar:
 	bash ./scripts/test-laya-sidecar.sh
+
+test-webhook:
+	$(PYTHON) scripts/test-webhook.py

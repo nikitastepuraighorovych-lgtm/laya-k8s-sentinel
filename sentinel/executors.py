@@ -96,7 +96,7 @@ class OpsExecutor:
             self.notifier.metrics.inc_blocked("ops", gate_res.reason.split()[0])
             self._emit_alert(signal, decision, executed, blocked_reason)
         else:
-            self._execute_action(signal, executed, snapshot)
+            self._execute_action(signal, decision, executed, snapshot)
             if executed not in ("wait", "alert_only"):
                 self.gate.record_action("ops", signal.namespace, signal.workload or signal.pod, now=now)
 
@@ -147,7 +147,13 @@ class OpsExecutor:
             previous_replicas=prev_replicas,
         )
 
-    def _execute_action(self, signal: Signal, action: str, snapshot: RollbackSnapshot) -> None:
+    def _execute_action(
+        self,
+        signal: Signal,
+        decision: OpsDecision,
+        action: str,
+        snapshot: RollbackSnapshot,
+    ) -> None:
         if action == "wait":
             return
         if action == "restart_pod" and signal.pod:
@@ -159,6 +165,7 @@ class OpsExecutor:
                 "SentinelRestartPod",
                 "Autonomous pod restart executed by laya-sentinel",
             )
+            self._emit_alert(signal, decision, action, "autonomous pod restart executed")
         elif action == "rollback_revision" and signal.workload:
             prev_rev = self.kube.rollback_deployment(signal.namespace, signal.workload)
             self.kube.emit_event(
@@ -168,6 +175,7 @@ class OpsExecutor:
                 "SentinelRollback",
                 f"Rolled back Deployment to revision {prev_rev}",
             )
+            self._emit_alert(signal, decision, action, f"rolled back Deployment to revision {prev_rev}")
         elif action == "scale_replicas" and signal.workload:
             current = snapshot.previous_replicas or 1
             target = min(self.config.max_replicas_cap, current + 1)
@@ -179,6 +187,7 @@ class OpsExecutor:
                 "SentinelScaleUp",
                 f"Scaled Deployment from {current} to {target} replicas",
             )
+            self._emit_alert(signal, decision, action, f"scaled Deployment from {current} to {target} replicas")
         elif action == "cordon_node" and signal.node:
             self.kube.cordon_node(signal.node)
             self.kube.emit_event(
@@ -189,8 +198,9 @@ class OpsExecutor:
                 f"Cordoned unhealthy node {signal.node}",
                 event_type="Warning",
             )
+            self._emit_alert(signal, decision, action, f"cordoned unhealthy node {signal.node}")
         elif action == "alert_only":
-            self._emit_alert(signal, None, "alert_only", "recommended alert_only")
+            self._emit_alert(signal, decision, "alert_only", "recommended alert_only")
 
     def _emit_alert(
         self,
@@ -213,9 +223,12 @@ class OpsExecutor:
                 "namespace": signal.namespace,
                 "workload": signal.workload,
                 "pod": signal.pod,
+                "node": signal.node,
                 "action": action,
+                "proposed_action": decision.recommended_action if decision else action,
                 "reason": reason,
                 "root_cause": decision.root_cause if decision else signal.reason,
+                "confidence": decision.root_cause_prob if decision else None,
                 "severity": decision.severity if decision else "Medium",
             }
         )
@@ -333,7 +346,10 @@ class SecurityExecutor:
         self, signal: Signal, decision: SecurityDecision, action: str
     ) -> List[str]:
         forensic_logs: List[str] = []
-        if action in ("suppress", "monitor"):
+        if action == "suppress":
+            return forensic_logs
+        if action == "monitor":
+            self._emit_security_alert(signal, decision, action, "suspicious reconnaissance activity observed")
             return forensic_logs
 
         if action == "network_quarantine" and signal.pod:
@@ -388,9 +404,11 @@ class SecurityExecutor:
                 "pod": signal.pod,
                 "node": signal.node,
                 "threat_class": decision.threat_class,
+                "confidence": decision.threat_prob,
                 "true_positive_prob": decision.is_true_positive_prob,
                 "severity": decision.severity,
                 "action": action,
+                "proposed_action": decision.containment_action,
                 "reason": reason,
             }
         )

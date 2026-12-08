@@ -49,6 +49,10 @@ class SentinelConfig:
     verify_delay_seconds: int = 60
     watch_interval_seconds: int = 15
     webhook_url: str = ""
+    webhook_format: str = "auto"
+    min_alert_severity: str = "Low"
+    telegram_chat_id: str = ""
+    cluster_name: str = ""
     namespace: str = "autopilot-system"
     in_cluster: bool = True
     max_replicas_cap: int = 20                    # Hard ceiling for autonomous scale_replicas
@@ -134,6 +138,14 @@ def load_config(policy_path: str = "/etc/sentinel/policy.json") -> SentinelConfi
             os.getenv("SENTINEL_WATCH_INTERVAL_SECONDS", str(data.get("watchIntervalSeconds", 15)))
         ),
         webhook_url=os.getenv("SENTINEL_WEBHOOK_URL", notifications.get("webhookUrl", "")),
+        webhook_format=os.getenv("SENTINEL_WEBHOOK_FORMAT", str(notifications.get("format", "auto"))).strip().lower(),
+        min_alert_severity=os.getenv(
+            "SENTINEL_MIN_ALERT_SEVERITY", str(notifications.get("minSeverity", "Low"))
+        ).strip(),
+        telegram_chat_id=os.getenv(
+            "SENTINEL_TELEGRAM_CHAT_ID", str(notifications.get("telegramChatId", ""))
+        ).strip(),
+        cluster_name=os.getenv("SENTINEL_CLUSTER_NAME", str(notifications.get("clusterName", ""))).strip(),
         namespace=os.getenv("SENTINEL_NAMESPACE", data.get("namespace", "autopilot-system")),
         in_cluster=_parse_bool(os.getenv("SENTINEL_IN_CLUSTER"), True),
         max_replicas_cap=int(os.getenv("SENTINEL_MAX_REPLICAS_CAP", str(data.get("maxReplicasCap", 20)))),

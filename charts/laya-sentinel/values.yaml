@@ -723,6 +723,18 @@ sentinel:
     highBlastConfidence: 0.93
   notifications:
     webhookUrl: ""
+    # auto | slack | discord | telegram | teams | generic
+    format: "auto"
+    # Low | Medium | High | Critical
+    minSeverity: "Low"
+    # Required only for Telegram Bot API webhooks (or pass ?chat_id=... in webhookUrl)
+    telegramChatId: ""
+    # Optional cluster name shown in alert headers
+    clusterName: ""
+    # Optional Kubernetes Secret name for storing webhook credentials safely
+    existingSecret: ""
+    existingSecretWebhookKey: "webhookUrl"
+    existingSecretTelegramChatIdKey: "telegramChatId"
   networkPolicy:
     enabled: true
 

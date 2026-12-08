@@ -105,9 +105,29 @@ spec:
                 name: {{ include "laya-sentinel.fullname" . }}
             {{- end }}
           {{- end }}
-          {{- with .Values.env }}
+          {{- $webhookSecret := "" }}
+          {{- if .Values.sentinel.enabled }}
+          {{- $webhookSecret = .Values.sentinel.notifications.existingSecret | default "" }}
+          {{- end }}
+          {{- if or .Values.env $webhookSecret }}
           env:
+            {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if $webhookSecret }}
+            - name: SENTINEL_WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $webhookSecret | quote }}
+                  key: {{ .Values.sentinel.notifications.existingSecretWebhookKey | default "webhookUrl" | quote }}
+                  optional: true
+            - name: SENTINEL_TELEGRAM_CHAT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $webhookSecret | quote }}
+                  key: {{ .Values.sentinel.notifications.existingSecretTelegramChatIdKey | default "telegramChatId" | quote }}
+                  optional: true
+            {{- end }}
           {{- end }}
           {{- with .Values.livenessProbe }}
           livenessProbe:

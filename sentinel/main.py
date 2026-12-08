@@ -38,7 +38,14 @@ def build_runtime() -> tuple[SentinelHTTPServer, ClusterWatcher]:
     correlator = Correlator()
     gate = PolicyGate(cfg)
     metrics = MetricsRegistry()
-    notifier = Notifier(webhook_url=cfg.webhook_url, metrics=metrics)
+    notifier = Notifier(
+        webhook_url=cfg.webhook_url,
+        metrics=metrics,
+        webhook_format=cfg.webhook_format,
+        min_severity=cfg.min_alert_severity,
+        telegram_chat_id=cfg.telegram_chat_id,
+        cluster_name=cfg.cluster_name,
+    )
     ops_exec = OpsExecutor(cfg, kube, laya, correlator, gate, notifier)
     sec_exec = SecurityExecutor(cfg, kube, laya, correlator, gate, notifier)
     watcher = ClusterWatcher(cfg, kube, correlator, gate, ops_exec, sec_exec)
