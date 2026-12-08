@@ -1,0 +1,20 @@
+laya-k8s-sentinel has been deployed!
+
+  Release:    {{ .Release.Name }}
+  Namespace:  {{ .Release.Namespace }}
+  Mode:       {{ .Values.sentinel.mode }}
+  Defense:    {{ .Values.sentinel.defense.enabled }} (Falco subchart: {{ index .Values "falco" "enabled" }})
+  Operations: {{ .Values.sentinel.operations.enabled }} (NPD subchart: {{ index .Values "node-problem-detector" "enabled" }})
+
+1. Webhook endpoints (ClusterIP service {{ include "laya-sentinel.fullname" . }}:{{ .Values.service.port }}):
+   - Falco http_output:      http://{{ include "laya-sentinel.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}/webhook/falco
+   - Alertmanager webhook:   http://{{ include "laya-sentinel.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}/webhook/alertmanager
+   - Prometheus metrics:     /metrics
+
+2. Inspect autonomous incident records:
+   kubectl get incidentrecords -A
+
+3. Switch modes without reinstalling:
+   helm upgrade {{ .Release.Name }} charts/laya-sentinel -n {{ .Release.Namespace }} --set sentinel.mode=alert-only
+   helm upgrade {{ .Release.Name }} charts/laya-sentinel -n {{ .Release.Namespace }} --set sentinel.mode=guarded
+   helm upgrade {{ .Release.Name }} charts/laya-sentinel -n {{ .Release.Namespace }} --set sentinel.mode=autonomous

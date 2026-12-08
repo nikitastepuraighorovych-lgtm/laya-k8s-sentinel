@@ -1,0 +1,22 @@
+{{- if .Values.tests.enabled }}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: "{{ include "laya-sentinel.fullname" . }}-test-connection"
+  labels:
+    {{- include "laya-sentinel.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": test
+spec:
+  containers:
+    - name: wget
+      image: "{{ .Values.tests.image.repository }}:{{ .Values.tests.image.tag }}"
+      {{- if .Values.service.ports }}
+      command: ['wget']
+      args: ['{{ include "laya-sentinel.fullname" . }}:{{ (index .Values.service.ports 0).port }}']
+      {{- else }}
+      command: ['wget']
+      args: ['{{ include "laya-sentinel.fullname" . }}:{{ .Values.service.port }}']
+      {{- end }}
+  restartPolicy: Never
+{{- end }}

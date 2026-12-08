@@ -1,0 +1,12 @@
+dependencies:
+- name: falco
+  repository: https://falcosecurity.github.io/charts
+  version: 4.22.0
+- name: node-problem-detector
+  repository: https://charts.deliveryhero.io/
+  version: 2.3.14
+- name: metrics-server
+  repository: https://kubernetes-sigs.github.io/metrics-server/
+  version: 3.14.0
+digest: sha256:a3a9348fa321d49c054166b2f7e4cc66cb8d0e95894149b89930dddb633259ab
+generated: "2026-12-07T19:12:54.935897+02:00"

@@ -1,0 +1,8 @@
+[project]
+name = "laya-k8s-sentinel"
+version = "0.1.0"
+description = "Autonomous Kubernetes defense and self-healing controller powered by the LAYA classifier model"
+requires-python = ">=3.9"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

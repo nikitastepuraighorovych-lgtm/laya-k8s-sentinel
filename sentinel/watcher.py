@@ -1,0 +1,129 @@
+"""Background Kubernetes pod/metrics watcher feeding Ops & API-security signals."""
+
+from __future__ import annotations
+
+import threading
+from typing import Optional
+
+from sentinel.config import SentinelConfig
+from sentinel.correlator import Correlator, Signal
+from sentinel.executors import OpsExecutor, SecurityExecutor
+from sentinel.kube_client import KubeClient, PodInfo
+
+FAILING_REASONS = {
+    "CrashLoopBackOff",
+    "OOMKilled",
+    "ImagePullBackOff",
+    "ErrImagePull",
+    "CreateContainerConfigError",
+}
+
+
+class ClusterWatcher:
+    """Periodic watcher detecting pod failures, OOMs, pre-OOM drift, and privileged pods."""
+
+    def __init__(
+        self,
+        config: SentinelConfig,
+        kube: KubeClient,
+        correlator: Correlator,
+        policy_gate,
+        ops_executor: OpsExecutor,
+        security_executor: SecurityExecutor,
+    ) -> None:
+        self.config = config
+        self.kube = kube
+        self.correlator = correlator
+        self.policy_gate = policy_gate
+        self.ops_executor = ops_executor
+        self.security_executor = security_executor
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._run_loop, name="cluster-watcher", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread:
+            self._thread.join(timeout=3)
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.reconcile_once()
+            except Exception:
+                pass
+            self._stop_event.wait(self.config.watch_interval_seconds)
+
+    def reconcile_once(self) -> None:
+        pods = self.kube.list_pods()
+        workloads = {(p.namespace, p.owner_name or p.name) for p in pods}
+        self.policy_gate.update_total_workloads(len(workloads))
+
+        for pod in pods:
+            self._inspect_pod(pod)
+
+        for metric in self.kube.list_pod_metrics():
+            if metric.memory_pct >= 92.0:
+                sig = Signal(
+                    track="ops",
+                    namespace=metric.namespace,
+                    workload=metric.name.rsplit("-", 2)[0] if "-" in metric.name else metric.name,
+                    pod=metric.name,
+                    reason="PreOOMMemoryPressure",
+                    details=f"memory_pct={metric.memory_pct} cpu_m={metric.cpu_millicores}",
+                )
+                if self.correlator.should_process(sig):
+                    self.ops_executor.handle(sig)
+
+    def _inspect_pod(self, pod: PodInfo) -> None:
+        # 1. Control-plane security check: unexpected privileged pod outside protected namespaces
+        if pod.privileged and pod.namespace not in self.config.protected_namespaces:
+            sec_sig = Signal(
+                track="security",
+                namespace=pod.namespace,
+                workload=pod.owner_name or pod.name,
+                workload_kind=pod.owner_kind,
+                pod=pod.name,
+                node=pod.node_name,
+                rule="PrivilegedPodDetected",
+                priority="Critical",
+                privileged=True,
+                details="privileged=true container launched outside protected namespaces",
+                image_digest=pod.image,
+                labels=pod.labels,
+                annotations=pod.annotations,
+            )
+            if self.correlator.should_process(sec_sig):
+                self.security_executor.handle(sec_sig)
+
+        # 2. Operational failure check
+        if pod.oom_killed or pod.reason in FAILING_REASONS or pod.restart_count >= 3:
+            logs = self.kube.get_pod_logs(pod.namespace, pod.name, tail_lines=5)
+            rollout_age: Optional[int] = None
+            if pod.owner_kind == "Deployment" and pod.owner_name:
+                dep = self.kube.get_deployment(pod.namespace, pod.owner_name)
+                if dep:
+                    rollout_age = dep.rollout_age_sec
+
+            ops_sig = Signal(
+                track="ops",
+                namespace=pod.namespace,
+                workload=pod.owner_name or pod.name,
+                workload_kind=pod.owner_kind,
+                pod=pod.name,
+                node=pod.node_name,
+                reason=pod.reason or ("OOMKilled" if pod.oom_killed else "HighRestarts"),
+                restart_count=pod.restart_count,
+                oom_killed=pod.oom_killed,
+                recent_rollout_age_sec=rollout_age,
+                log_lines=logs,
+                labels=pod.labels,
+                annotations=pod.annotations,
+            )
+            if self.correlator.should_process(ops_sig):
+                self.ops_executor.handle(ops_sig)
