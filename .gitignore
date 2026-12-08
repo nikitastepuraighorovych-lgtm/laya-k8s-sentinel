@@ -1,0 +1,33 @@
+# Python bytecode, caches, and virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Exported LAYA / ONNX model weights (too large for Git; bake into container images)
+models/
+*.onnx
+*.onnx.data
+*.safetensors
+*.pt
+*.bin
+
+# Downloaded Helm subchart tarballs (keep Chart.yaml + Chart.lock, rebuild via `helm dependency build`)
+charts/*/charts/*.tgz
+
+# Local secrets, kubeconfigs, and environment overrides
+.env
+.env.*
+*.kubeconfig
+values.local.yaml
+values-secret*.yaml
+
+# OS & IDE files
+.DS_Store
+.vscode/
+.idea/
